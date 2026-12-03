@@ -1187,8 +1187,10 @@ __aicore__ __forceinline__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(c
                         uint32_t n_burst = offset != 0xFFFFFFFFFFFFFFFFul ? 2 : 0;
                         asc_copy_gm2ub_align(dst, kv_base + offset, n_burst,
                             F::BYTES_PER_TOKEN, 0, 0, false,
-                            NUM_HEAD_SPLITS > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                               : asc_load_l2_cache_mode::NOTALLOC_KEEP, // When use the decoding kernel to perform prefill-like work, adjusting this may have benefit
+                            // 同一请求的解码行会重复读取滑窗 KV。
+                            (NUM_HEAD_SPLITS > 1 || (H_Q == 64 && !F::IS_FP4))
+                                ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+                                : asc_load_l2_cache_mode::NOTALLOC_KEEP,
                             cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
                         dst += 2 * UB_TOKEN_BYTES;
                     }
