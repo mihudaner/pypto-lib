@@ -49,7 +49,7 @@ def _unused_native_tail(query: pl.Tensor, window_indices: pl.Tensor, window_cach
     return attention_hidden
 
 
-def _make_program(finish_attention, prepacked_wvo):
+def _make_program(finish_attention, prepacked_wvo, select_indices=_select_qli_attention):
     @pl.jit
     def c2a_full_attention_program(
         prev_sublayer: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -152,8 +152,8 @@ def _make_program(finish_attention, prepacked_wvo):
                 latent, index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
                 compressed_slots, index_cache, num_tokens,
             )
-            _select_qli_attention(index_q, index_sf, weights, index_cache, index_cache, index_block_table,
-                                  token_to_req_indices, compressed_lens, metadata, topk_indices, num_tokens, False)
+            select_indices(index_q, index_sf, weights, index_cache, index_cache, index_block_table,
+                           token_to_req_indices, compressed_lens, metadata, topk_indices, num_tokens, False)
             # 稀疏 attention 才消费主 Q 和滑窗 KV，排在索引任务之后提交。
             query = pl.create_tensor([capacity, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             kv_projection = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
@@ -251,9 +251,9 @@ def compile_program(output_dir, *, wv_o_layout="pypto"):
     prepacked = wv_o_layout == "deepinfer_packed"
     program = c2a_full_attention_program
     if prepacked:
-        from c2a_full_attention.wv_hc import native_attention_tail
+        from c2a_full_attention.wv_hc import native_attention_tail, select_batched_index
 
-        program = _make_program(native_attention_tail, True)
+        program = _make_program(native_attention_tail, True, select_batched_index)
     config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, save_kernels_dir=str(directory))
     runtime = passes.runtime_kind_from_name("host_build_graph_experimental")
     with passes.PassContext([], runtime=runtime):

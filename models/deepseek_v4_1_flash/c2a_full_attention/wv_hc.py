@@ -7,10 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
-"""在当前 Simpler 上执行离线预打包权重的 DeepGEMM WV/O。"""
+"""在 Simpler 上运行预打包路径的分页索引、稀疏注意力和输出投影。"""
 import os
 from pathlib import Path
 import pypto.language as pl
+from decode_indexer import deepseek_select_attention
 from lightning_indexer import LI_INCLUDES
 from config import FLASH as M
 
@@ -25,6 +26,37 @@ _DEEPGEMM = Path(_root).expanduser().resolve() / "deep_gemm" / "include"
 if not (_DEEPGEMM / "deep_gemm" / "experimental" / "v41f_wv_o_proj.hpp").is_file():
     raise FileNotFoundError(f"未找到 DeepGEMM-Ascend 设备头，检查 DEEPGEMM_ASCEND_ROOT={_root}")
 _INCLUDES = (*LI_INCLUDES, _DEEPGEMM, _NATIVE)
+
+_SCORE_SOURCE = _NATIVE / "index_score.cpp"
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_SCORE_SOURCE, aiv_source=_SCORE_SOURCE,
+               dual_aiv_dispatch=True, include_dirs=_INCLUDES)
+def _batched_index_score(
+    query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor, key: pl.Tensor, key_scale: pl.Tensor,
+    table: pl.Tensor, request_ids: pl.Tensor, lengths: pl.Tensor, metadata: pl.Tensor,
+    scores: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT64],
+) -> pl.Tensor:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def select_batched_index(
+    query: pl.Tensor, query_scale: pl.Tensor, weights: pl.Tensor, key: pl.Tensor, key_scale: pl.Tensor,
+    table: pl.Tensor, request_ids: pl.Tensor, lengths: pl.Tensor, metadata: pl.Tensor,
+    indices: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], sorted_index: pl.constexpr,
+):
+    """按 64 行页计算索引分数，并沿用模型的 Top512 并列顺序和物理页映射。"""
+    tokens = pl.tensor.dim(query, 0)
+    page_rows = pl.tensor.dim(key, 1)
+    width = (pl.tensor.dim(table, 1) * page_rows + 255) // 256 * 256
+    active_rows = pl.cast(num_tokens, pl.INT64)
+    scores = pl.create_tensor([tokens, width], dtype=pl.BF16)
+    with pl.spmd(32, name_hint="qli_score"):
+        _batched_index_score(query, query_scale, weights, key, key_scale, table, request_ids, lengths,
+                             metadata, scores, active_rows)
+    deepseek_select_attention(scores, lengths, table, request_ids, indices, num_tokens, page_rows, sorted_index)
+
 
 _WVO_SOURCE = Path(__file__).with_name("flash_mla") / "entry_wvo.cpp"
 

@@ -48,6 +48,8 @@ python -m c2a_full_attention.run_c2a_full_attention \
 
 A5 单卡 32 个 AIC、64 个 AIV、96 个存储行时，可以在模型加载阶段重排 WV/O 权重，启用融合输出投影。第二个 decode 步仍可在同一容量内使用较少的有效行。其他容量（例如 B8 的 48 行）使用默认产物。
 
+B16、Dspark=5 的预打包入口也使用分批分页打分。每个计算簇的 AIC 算出首块后立即交给 AIV，随后两条 AIV 轮流接收最多三个块，在归约当前批时写回上一批。索引仍使用四个 E8M0 的逐组 scale、按头 BF16 累加和原有的 Top512 并列顺序。
+
 构建可选产物时设置 `DEEPGEMM_ASCEND_ROOT`，指向 DeepGEMM-Ascend 源码根目录，设备头使用经验证的版本 `fd5d22d85e`。默认构建和已编译产物的执行都不需要此环境变量。
 
 ```bash
