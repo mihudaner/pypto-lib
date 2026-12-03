@@ -17,8 +17,8 @@ from statistics import mean
 import torch
 import torch_npu  # noqa: F401
 
-from c2a_full_attention import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention
-from c2a_torch_fixture import DYNAMIC_INPUTS, cache_snapshot, load_case, validate
+from . import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention
+from .c2a_torch_fixture import DYNAMIC_INPUTS, cache_snapshot, load_case, validate
 
 
 def copy_values(target, source, names):

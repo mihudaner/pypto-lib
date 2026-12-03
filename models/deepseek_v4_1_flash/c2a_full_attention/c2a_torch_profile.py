@@ -23,9 +23,9 @@ def capture(artifact, fixture, directory, device_id):
     import torch
     import torch_npu  # noqa: F401
     from torch_npu.profiler import ProfilerActivity, profile
-    from c2a_full_attention import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention
-    from c2a_torch_fixture import DYNAMIC_INPUTS, load_case, validate
-    from run_c2a_full_attention import copy_values
+    from . import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention
+    from .c2a_torch_fixture import DYNAMIC_INPUTS, load_case, validate
+    from .run_c2a_full_attention import copy_values
 
     device = torch.device(f"npu:{device_id}")
     torch.npu.set_device(device)

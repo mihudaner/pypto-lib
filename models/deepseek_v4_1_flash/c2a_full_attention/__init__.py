@@ -74,7 +74,7 @@ class C2AFullAttention:
 
     def __init__(self, artifact_dir, device):
         import torch_npu  # noqa: F401
-        from c2a_torch_runtime import C2ARuntime
+        from .c2a_torch_runtime import C2ARuntime
 
         self.device = torch.device(device)
         if self.device.type != "npu" or self.device.index != torch.npu.current_device():

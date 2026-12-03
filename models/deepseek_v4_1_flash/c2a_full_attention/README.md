@@ -1,6 +1,6 @@
 # A5 上的独立 PyTorch C2A full attention 算子
 
-`torch.ops.pypto.dsv41_c2a_full_attention` 运行 DeepSeek V4.1 Flash 第 2 层（从 0 编号）的单卡 decode。一次 PyTorch 调用提交一个多任务 PyPTO 程序，由 Simpler A5 HBG 执行。框架入口和模型计算分别见 [PyTorch 算子](c2a_full_attention.py) 和 [PyPTO 编排](c2a_torch_program.py)。
+`torch.ops.pypto.dsv41_c2a_full_attention` 运行 DeepSeek V4.1 Flash 第 2 层（从 0 编号）的单卡 decode。一次 PyTorch 调用提交一个多任务 PyPTO 程序，由 Simpler A5 HBG 执行。框架入口和模型计算分别见 [PyTorch 算子](__init__.py) 和 [PyPTO 编排](c2a_torch_program.py)。
 
 ## 输入、输出与持久状态
 
@@ -24,14 +24,14 @@ export C2A_MODEL="$(git rev-parse --show-toplevel)/models/deepseek_v4_1_flash"
 export C2A_RUN="$(pwd)/build_output/c2a_full_torch"
 export PYTHONPATH="$C2A_MODEL:$(git rev-parse --show-toplevel)${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -p "$C2A_RUN"
-python "$C2A_MODEL/c2a_torch_program.py" --output-dir "$C2A_RUN/artifact"
-python "$C2A_MODEL/c2a_torch_fixture.py" "$C2A_RUN/b16" --batch 16 --history 262144
+python -m c2a_full_attention.c2a_torch_program --output-dir "$C2A_RUN/artifact"
+python -m c2a_full_attention.c2a_torch_fixture "$C2A_RUN/b16" --batch 16 --history 262144
 ```
 
 切换到运行环境。在已分配的单卡任务内运行下面的完整示例，设备由 `TASK_DEVICE` 提供。驱动负责加载权重、创建输入与输出、连续运行两步、验证整个缓存和收集 A/B/B/A 计时。指定 `--validate-only` 可单做功能验证。不同 B 可以复用已编译的程序，每次图捕获使用固定的 Tensor 地址和容量。
 
 ```bash
-python "$C2A_MODEL/run_c2a_full_attention.py" \
+python -m c2a_full_attention.run_c2a_full_attention \
     --artifact "$C2A_RUN/artifact" --fixture "$C2A_RUN/b16" --output "$C2A_RUN/b16-result.json"
 ```
 
@@ -45,7 +45,7 @@ import torch
 import torch_npu
 
 from c2a_full_attention import C2AFullAttention
-from c2a_torch_fixture import DYNAMIC_INPUTS, load_case
+from c2a_full_attention.c2a_torch_fixture import DYNAMIC_INPUTS, load_case
 
 root = Path(os.environ["C2A_RUN"])
 device = torch.device("npu", int(os.environ["TASK_DEVICE"]))
@@ -97,7 +97,7 @@ B=16、T=96 的两组计时各在一次单卡分配内完成，A 为直接向 Si
 硬件区间对应 `aicore_kernel_0 / KERNEL_MIX_AIC`，含 Simpler 核内调度与等待；A2 有一次 1308.91 µs 的长尾，计入均值。stream Event 区间还包含主机提交期间的设备空闲和运行时的其他工作。这两组使用同一套核内代码，差值对应执行方式。计时任务分别为 `task_20261203_100201_203078121647` 与 `task_20261203_100255_208421820495`。重新采集硬件四段并从 trace 复算可运行下列命令。[硬件事件筛选与计时](c2a_torch_profile.py)
 
 ```bash
-python "$C2A_MODEL/c2a_torch_profile.py" \
+python -m c2a_full_attention.c2a_torch_profile \
     --artifact "$C2A_RUN/artifact" --fixture "$C2A_RUN/b16" --trace-dir "$C2A_RUN/profile"
-python "$C2A_MODEL/c2a_torch_profile.py" --trace-dir "$C2A_RUN/profile" --read-only
+python "$C2A_MODEL/c2a_full_attention/c2a_torch_profile.py" --trace-dir "$C2A_RUN/profile" --read-only
 ```
