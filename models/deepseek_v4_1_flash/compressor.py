@@ -413,25 +413,44 @@ def _current_hidden_tile(source: pl.Tensor, weight: pl.Tensor, output: pl.Tensor
 
 
 @pl.jit.inline
+def _current_hidden_pair(x: pl.Tensor, wkv: pl.Tensor, wgate: pl.Tensor,
+                         kv: pl.Tensor, gate: pl.Tensor, row: pl.Scalar[pl.INDEX],
+                         col: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX]):
+    """同一个 BF16 输入列块同时供给两路 GEMM，分别保留各自的 FP32 K 累加链。"""
+    a = pl.load(x, [row, 0], [96, 512], valid_shape=[rows, 512], target_memory=pl.Mem.Mat)
+    left = pl.set_validshape(a, 96, 512)
+    wk = pl.load(wkv, [0, col], [512, 64], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    wg = pl.load(wgate, [0, col], [512, 64], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    sum_kv = pl.matmul(left, wk)
+    sum_gate = pl.matmul(left, wg)
+    for k in pl.pipeline(512, D, 512, stage=2):
+        a = pl.load(x, [row, k], [96, 512], valid_shape=[rows, 512], target_memory=pl.Mem.Mat)
+        left = pl.set_validshape(a, 96, 512)
+        wk = pl.load(wkv, [k, col], [512, 64], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        wg = pl.load(wgate, [k, col], [512, 64], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        sum_kv = pl.matmul_acc(sum_kv, left, wk)
+        sum_gate = pl.matmul_acc(sum_gate, left, wg)
+    kv = pl.store(pl.set_validshape(sum_kv, rows, 64), [row, col], kv)
+    gate = pl.store(pl.set_validshape(sum_gate, rows, 64), [row, col], gate)
+    return kv, gate
+
+
+@pl.jit.inline
 def c2a_current_hidden_project(x: pl.Tensor, wkv: pl.Tensor, wgate: pl.Tensor,
                                widx: pl.Tensor, kv: pl.Tensor, gate: pl.Tensor,
                                heads: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
-    # 三个分支读取同一个输入。每个列片拥有独立的输出地址。
-    tiles_per_row = HEAD_DIM // 64 * 2 + 1
-    blocks = (num_tokens + 95) // 96 * tiles_per_row
+    panels = HEAD_DIM // 64
+    blocks = (num_tokens + 95) // 96 * (panels + 1)
     workers = pl.max(pl.min(blocks, pl.system.available_cluster_count()), 1)
-    with pl.spmd(workers, name_hint="c2a_current_hidden_proj"):
+    with pl.spmd(workers, name_hint="c2a_current_hidden_pair"):
         worker = pl.tile.get_block_idx()
         for tile in pl.range(worker, blocks, workers):
-            row = tile // tiles_per_row * 96
-            panel = tile % tiles_per_row
+            row = tile // (panels + 1) * 96
+            panel = tile % (panels + 1)
             rows = pl.min(96, num_tokens - row)
-            for index in pl.unroll(HEAD_DIM // 64):
-                if panel == index:
-                    kv = _current_hidden_tile(x, wkv, kv, row, index * 64, rows, 64)
-                elif panel == index + HEAD_DIM // 64:
-                    gate = _current_hidden_tile(x, wgate, gate, row, index * 64, rows, 64)
-            if panel == 2 * HEAD_DIM // 64:
+            if panel < panels:
+                kv, gate = _current_hidden_pair(x, wkv, wgate, kv, gate, row, panel * 64, rows)
+            else:
                 heads = _current_hidden_tile(x, widx, heads, row, 0, rows, 32)
     return kv, gate, heads
 
