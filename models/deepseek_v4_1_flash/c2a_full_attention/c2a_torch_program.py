@@ -20,6 +20,7 @@ from decode_c2a_full import (
 from config import C2A_STORAGE_ROWS, COMPRESSED_CACHE_GROUP, WINDOW_CACHE_GROUP
 from c2a_full_attention.hc_tail import ffn_hc
 from hc import PRE_NORM_STORE_T_TILE, hc_post, hc_pre_moe, hc_project, hc_sinkhorn
+from c2a_full_attention.flash_attention import fused_sparse_attention
 from c2a_full_attention.hc_front import collapsed_attention_input
 from compressor import c2a_current_hidden_project, c2a_compressor_publish_native
 from c2a_full_attention.index_key import project_publish_key
@@ -156,9 +157,13 @@ def c2a_full_attention_program(
         hc_sinkhorn(inv_attn, partial_attn, hc_attn_scale, hc_attn_base, attn_pre_mix, attn_post, attn_residual)
         attn_payload = pl.create_tensor([capacity, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
         attn_scales = pl.create_tensor([capacity, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
-        gather_sparse_attention_mxfp8_layout(query, window_indices, window_cache, topk_indices, compressed_cache,
-                                              attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, capacity,
-                                              num_tokens, compressed_keys=INDEX_TOPK, deepinfer_cache=True)
+        if pl.system.available_cluster_count() == 32 and pl.system.available_aiv_count() == 64:
+            fused_sparse_attention(query, window_cache, window_indices, compressed_cache, topk_indices, attn_sink,
+                                   rope_cos, rope_sin, attn_payload, attn_scales, capacity)
+        else:
+            gather_sparse_attention_mxfp8_layout(query, window_indices, window_cache, topk_indices, compressed_cache,
+                                                  attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, capacity,
+                                                  num_tokens, compressed_keys=INDEX_TOPK, deepinfer_cache=True)
         if pl.system.available_cluster_count() == 32:
             c2a_wv_o(attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
                      x_hc, attn_post, attn_residual, attention_hidden, num_tokens)
