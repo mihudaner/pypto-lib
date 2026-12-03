@@ -2,7 +2,7 @@
 #pragma once
 namespace deep_gemm::experimental {
 
-// 17 行的 NZ 步长包含一个填充行，MTE3 将各个 K8 分块拼入 L1 的 48 行。
+// UB 的 NZ 步长包含一个填充行。每条 AIV 把 16 行写入同一 L1 矩阵的上半或下半。
 inline constexpr uint32_t kFfnFractal = 8, kFfnNzPitch = 17;
 inline constexpr uint32_t kFfnNzStream = kFfnBandWidth * kFfnNzPitch;
 inline constexpr uint32_t kFfnNzUbBase = 152 * 1024;
@@ -53,13 +53,13 @@ __simd_vf__ inline void vf_post_output(__ubuf__ bfloat16_t* y, __ubuf__ float* s
 __aicore__ inline void post_output_tile(__gm__ float* residual,
                                        __gm__ float* post, __gm__ float* mix, __gm__ float* output,
                                        uint32_t block, uint32_t lane) {
-    constexpr uint32_t d = 5120, n = 160, rows = 48;
+    constexpr uint32_t d = 5120, n = kFfnBandWidth, rows = kFfnRowsPerLane;
     constexpr auto load_policy = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto store_policy = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
     auto* value = reinterpret_cast<__ubuf__ bfloat16_t*>(0);
     auto* wp = reinterpret_cast<__ubuf__ float*>(144 * 1024);
     auto* wm = reinterpret_cast<__ubuf__ float*>(148 * 1024);
-    constexpr uint32_t tile_rows = 16;
+    constexpr uint32_t tile_rows = kFfnTileRows;
     auto load_residual = [&](uint32_t tile) __aicore__ {
         auto* buf = reinterpret_cast<__ubuf__ float*>((32 + tile % 2 * 48) * 1024);
         auto* src = residual + (lane * rows + tile * tile_rows) * 4 * d + block * n;
@@ -73,7 +73,7 @@ __aicore__ inline void post_output_tile(__gm__ float* residual,
     deep_gemm::wait_intra_block(PIPE_V, lane, kODrainSlot);
     auto* nz = reinterpret_cast<__ubuf__ float*>(kFfnNzUbBase);
     #pragma unroll
-    for (uint32_t tile = 0; tile < 3; ++tile) {
+    for (uint32_t tile = 0; tile < kFfnTiles; ++tile) {
         auto evt = static_cast<event_t>(tile % 2);
         auto* buf = reinterpret_cast<__ubuf__ float*>((32 + tile % 2 * 48) * 1024);
         auto* dst = output + (lane * rows + tile * tile_rows) * 4 * d + block * n;
@@ -86,13 +86,11 @@ __aicore__ inline void post_output_tile(__gm__ float* residual,
         set_flag(PIPE_V, PIPE_MTE3, evt);
         wait_flag(PIPE_V, PIPE_MTE3, evt);
         for (uint32_t stream = 0; stream < kFfnStreams; ++stream) {
-            auto* dst_l1 = kFfnBandL1[lane * kFfnStreams + stream].ptr() + tile * tile_rows * kFfnFractal;
+            auto* dst_l1 = kFfnBandL1[tile * kFfnStreams + stream].ptr() + lane * tile_rows * kFfnFractal;
             asc_copy_ub2l1(dst_l1, nz + stream * kFfnNzStream, kFfnBandWidth / kFfnFractal, tile_rows,
-                           kFfnNzPitch - tile_rows, kFfnRowsPerLane - tile_rows);
+                           kFfnNzPitch - tile_rows, tile_rows);
         }
-        if (tile == 2) {
-            set_intra_block(PIPE_MTE3, lane, kFfnL1ReadySlot);
-        }
+        set_intra_block(PIPE_MTE3, lane, ffn_tile_ready_slot(tile));
         asc_copy_ub2gm_align(dst, buf, tile_rows * 4, n * 4, store_policy, uint64_t(d) * 4, n * 4);
         if (tile == 0) {
             set_flag(PIPE_MTE3, PIPE_MTE2, evt);
