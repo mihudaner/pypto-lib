@@ -26,7 +26,7 @@ from compressor import c2a_current_hidden_project, c2a_compressor_publish_native
 from c2a_full_attention.index_key import project_publish_key
 from decode_indexer import _select_qli_attention, prepare_score_metadata
 from lightning_indexer import idx_q_pypto
-from qkv_proj_rope import prepare_qb_input, q_norm_quant, qb_proj, kv_proj, window_publish_layout
+from qkv_proj_rope import prepare_qb_input, q_norm_quant, qb_proj, qb_project_columns, kv_proj, window_publish_layout
 from sparse_attention import gather_sparse_attention_mxfp8_layout
 from decode_c2a_full import _project_c2a_output
 from c2a_full_attention.wv_o import c2a_wv_o
@@ -47,6 +47,40 @@ def _unused_native_tail(query: pl.Tensor, window_indices: pl.Tensor, window_cach
     capacity: pl.Scalar[pl.INDEX], num_tokens: pl.Scalar[pl.INT32], function: pl.Tensor, partials: pl.Tensor,
 ):
     return attention_hidden
+
+
+@pl.jit.inline(auto_scope=False)
+def qb_plain_columns(payload: pl.Tensor, packed_weight: pl.Tensor, a_scales: pl.Tensor,
+                     b_scales: pl.Tensor, query: pl.Tensor, ready: pl.Scalar[pl.TASK_ID]):
+    """对后 32 个头的非旋转列做完整投影，每个 AIC 负责一块 N256。"""
+    scale_width = Q_LORA // 32
+    weight: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
+    packed_a = pl.tensor.view(a_scales, [96, scale_width], layout=pl.MX_A_ZZ)
+    scale_bands = pl.tensor.view(b_scales, [LOCAL_H * HEAD_DIM // 16, 16 * scale_width], layout=pl.ND)
+    workers = pl.min(32, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="qb_plain", deps=[ready]):
+        worker = pl.tile.get_block_idx()
+        for panel in pl.range(worker, 32, workers):
+            col = (32 + pl.max(0, panel)) * HEAD_DIM
+            b_bytes = pl.tensor.view(scale_bands, [256 // 16, 16 * scale_width], offsets=[col // 16, 0])
+            packed_b = pl.tensor.view(b_bytes, [scale_width, 256], layout=pl.MX_B_NN)
+            a = pl.load(payload, [0, 0], [96, Q_LORA], target_memory=pl.Mem.Mat)
+            w = pl.load(weight, [0, col], [Q_LORA, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+            sa = pl.load(packed_a, [0, 0], [96, scale_width], target_memory=pl.Mem.Mat)
+            sb = pl.load(packed_b, [0, 0], [scale_width, 256], target_memory=pl.Mem.Mat)
+            left = pl.tile.extract(a, 0, 0, [96, 128], target_memory=pl.Mem.Left)
+            right = pl.tile.extract(w, 0, 0, [128, 256], target_memory=pl.Mem.Right)
+            left_scale = pl.tile.extract(sa, 0, 0, [96, 4], target_memory=pl.Mem.LeftScale)
+            right_scale = pl.tile.extract(sb, 0, 0, [4, 256], target_memory=pl.Mem.RightScale)
+            acc = pl.matmul_mx(left, left_scale, right, right_scale)
+            for k in pl.pipeline(128, Q_LORA, 128, stage=2):
+                left = pl.tile.extract(a, 0, k, [96, 128], target_memory=pl.Mem.Left)
+                right = pl.tile.extract(w, k, 0, [128, 256], target_memory=pl.Mem.Right)
+                left_scale = pl.tile.extract(sa, 0, k // 32, [96, 4], target_memory=pl.Mem.LeftScale)
+                right_scale = pl.tile.extract(sb, k // 32, 0, [4, 256], target_memory=pl.Mem.RightScale)
+                acc = pl.matmul_mx_acc(acc, left, left_scale, right, right_scale)
+            query = pl.store(acc, [0, col], query)
+    return query
 
 
 def _make_program(finish_attention, prepacked_wvo, select_indices=_select_qli_attention):
@@ -152,13 +186,20 @@ def _make_program(finish_attention, prepacked_wvo, select_indices=_select_qli_at
                 latent, index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
                 compressed_slots, index_cache, num_tokens,
             )
-            select_indices(index_q, index_sf, weights, index_cache, index_cache, index_block_table,
-                           token_to_req_indices, compressed_lens, metadata, topk_indices, num_tokens, False)
-            # 稀疏 attention 才消费主 Q 和滑窗 KV，排在索引任务之后提交。
             query = pl.create_tensor([capacity, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             kv_projection = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
-            qb_proj(qb, wq_b, qb_scale, wq_b_scale, query, rope_cos, rope_sin, num_tokens,
-                    LOCAL_H * HEAD_DIM, 0, 96, 256, 128, 24)
+            if prepacked_wvo:
+                qb_project_columns(qb, wq_b, qb_scale, wq_b_scale, query, rope_cos, rope_sin, num_tokens,
+                                   LOCAL_H * HEAD_DIM, 0, 96, 256, 128, 24, True, "qb_early")
+                scored = select_indices(index_q, index_sf, weights, index_cache, index_cache, index_block_table,
+                                        token_to_req_indices, compressed_lens, metadata, topk_indices, num_tokens, False)
+                # 打分退出后，Top512 用 AIV；AIC 同时补齐主 Q，供后面的 FlashMLA 使用。
+                qb_plain_columns(qb, wq_b, qb_scale, wq_b_scale, query, scored)
+            else:
+                select_indices(index_q, index_sf, weights, index_cache, index_cache, index_block_table,
+                               token_to_req_indices, compressed_lens, metadata, topk_indices, num_tokens, False)
+                qb_proj(qb, wq_b, qb_scale, wq_b_scale, query, rope_cos, rope_sin, num_tokens,
+                        LOCAL_H * HEAD_DIM, 0, 96, 256, 128, 24)
             kv_proj(payload, packed, wkv, wkv_scale, kv_projection, num_tokens, 96, 64, 256, 32, True)
             window_publish_layout(kv_projection, kv_norm_weight, rope_cos, rope_sin, window_slots, window_cache,
                                   num_tokens, deepinfer_cache=True)

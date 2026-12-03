@@ -52,10 +52,11 @@ def select_batched_index(
     width = (pl.tensor.dim(table, 1) * page_rows + 255) // 256 * 256
     active_rows = pl.cast(num_tokens, pl.INT64)
     scores = pl.create_tensor([tokens, width], dtype=pl.BF16)
-    with pl.spmd(32, name_hint="qli_score"):
+    with pl.spmd(32, name_hint="qli_score") as scored:
         _batched_index_score(query, query_scale, weights, key, key_scale, table, request_ids, lengths,
                              metadata, scores, active_rows)
     deepseek_select_attention(scores, lengths, table, request_ids, indices, num_tokens, page_rows, sorted_index)
+    return scored
 
 
 _WVO_SOURCE = Path(__file__).with_name("flash_mla") / "entry_wvo.cpp"
