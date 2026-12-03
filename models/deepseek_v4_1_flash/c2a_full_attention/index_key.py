@@ -10,7 +10,7 @@
 
 import pypto.language as pl
 from config import C2A_STORAGE_ROWS, INDEX_CACHE_GROUP, FLASH
-from decode_indexer import INDEX_PROJ_K_TILE, publish_index_worker
+from decode_indexer import INDEX_PROJ_K_TILE, _publish_index_worker
 
 HEAD_DIM = FLASH.head_dim
 INDEX_DIM = FLASH.index_head_dim
@@ -64,11 +64,7 @@ def _index_key_owner_vector(
     cluster = pl.tile.get_block_idx()
     worker = cluster * 2 + pl.tile.get_subblock_idx()
     workers = pl.tile.get_block_num() * 2
-    if pl.tile.get_subblock_idx() == 0:
-        pl.system.wait_intra_block(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-    else:
-        pl.system.wait_intra_block(18, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-    _written, _scales = publish_index_worker(
+    _written, _scales = _publish_index_worker(
         source,
         weight,
         cosine,
@@ -83,6 +79,7 @@ def _index_key_owner_vector(
         cluster * TOKEN_TILE,
         True,
         C2A_STORAGE_ROWS,
+        TOKEN_TILE,
     )
     return page_bytes
 

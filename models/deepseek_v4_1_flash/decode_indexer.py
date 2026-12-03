@@ -74,12 +74,12 @@ def publish_index_rows(
 
 
 @pl.jit.inline
-def publish_index_worker(source: pl.Tensor, weight: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
+def _publish_index_worker(source: pl.Tensor, weight: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
                          slots_matrix: pl.Tensor, data_rows: pl.Tensor, scale_rows: pl.Tensor,
                          num_tokens: pl.Scalar[pl.INT32], page_rows: pl.Scalar[pl.INDEX],
                          worker: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX],
                          source_row_offset: pl.Scalar[pl.INDEX], packed_pages: pl.constexpr,
-                         owner_rows: pl.constexpr):
+                         owner_rows: pl.constexpr, plan_capacity: pl.constexpr):
     """同一物理页由同一个向量核按原 token 次序写入。"""
     gamma_tile = pl.load(weight, [0], [INDEX_DIM], target_memory=pl.MemorySpace.Vec)
     source_batch = pl.tile.create(
@@ -98,37 +98,63 @@ def publish_index_worker(source: pl.Tensor, weight: pl.Tensor, cosine: pl.Tensor
     scale_batch = pl.tile.full([INDEX_KEY_ROW_TILE, INDEX_KEY_BYTE_TILE], dtype=pl.UINT8, value=0)
     slots_buffer = pl.tile.create([1, INDEX_KEY_SLOT_TILE], pl.INT64, target_memory=pl.MemorySpace.Vec)
     targets = pl.array.create(INDEX_KEY_ROW_TILE, pl.INT64)
+    if plan_capacity > 0:
+        # 在 AIC 投影期间选出本 AIV 的行，物理页内保持原 token 次序。
+        all_slots = pl.load(slots_matrix, [0, 0], [1, plan_capacity], valid_shape=[1, num_tokens],
+                            target_memory=pl.Mem.Vec)
+        row_ids = pl.array.create(plan_capacity, pl.INT32)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+        for (scan, count) in pl.while_(init_values=(pl.cast(0, pl.INDEX), pl.cast(0, pl.INDEX))):
+            pl.cond(scan < num_tokens)
+            slot_id = pl.tile.read(all_slots, [0, scan])
+            next_count = count
+            if slot_id >= 0 and (pl.cast(slot_id, pl.INDEX) // owner_rows) % workers == worker:
+                row_ids[count] = pl.cast(scan, pl.INT32)
+                next_count = count + 1
+            _scanned, scan_limit = pl.yield_(scan + 1, next_count)
+        if pl.tile.get_subblock_idx() == 0:
+            pl.system.wait_intra_block(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+        else:
+            pl.system.wait_intra_block(18, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+    else:
+        scan_limit = pl.cast(num_tokens, pl.INDEX)
     for (batch_cursor,) in pl.while_(init_values=(pl.cast(0, pl.INDEX),)):
-        pl.cond(batch_cursor < num_tokens)
+        pl.cond(batch_cursor < scan_limit)
         for (scan_cursor, pending) in pl.while_(init_values=(batch_cursor, pl.cast(0, pl.INDEX))):
-            pl.cond(scan_cursor < num_tokens and pending < INDEX_KEY_ROW_TILE)
+            pl.cond(scan_cursor < scan_limit and pending < INDEX_KEY_ROW_TILE)
             next_pending = pending
-            slot_lane = scan_cursor % INDEX_KEY_SLOT_TILE
-            if slot_lane == 0:
-                slot_count = pl.min(INDEX_KEY_SLOT_TILE, num_tokens - scan_cursor)
-                loaded_slots = pl.tile.gather_row(
-                    slots_buffer, slots_matrix,
-                    [0, 0], [0, scan_cursor], [1, INDEX_KEY_SLOT_TILE],
-                    valid_shape=[1, slot_count],
-                )
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
-            slot_i64 = pl.tile.read(slots_buffer, [0, slot_lane])
+            if plan_capacity > 0:
+                row_id = pl.cast(row_ids[scan_cursor], pl.INDEX)
+                slot_i64 = pl.tile.read(all_slots, [0, row_id])
+            else:
+                row_id = scan_cursor
+                slot_lane = scan_cursor % INDEX_KEY_SLOT_TILE
+                if slot_lane == 0:
+                    slot_count = pl.min(INDEX_KEY_SLOT_TILE, num_tokens - scan_cursor)
+                    loaded_slots = pl.tile.gather_row(
+                        slots_buffer, slots_matrix,
+                        [0, 0], [0, scan_cursor], [1, INDEX_KEY_SLOT_TILE],
+                        valid_shape=[1, slot_count],
+                    )
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 7)
+                slot_i64 = pl.tile.read(slots_buffer, [0, slot_lane])
             if slot_i64 >= 0:
                 slot = pl.cast(slot_i64, pl.INDEX)
-                if (slot // owner_rows) % workers == worker:
+                if plan_capacity > 0 or (slot // owner_rows) % workers == worker:
                     targets[pending] = slot_i64
                     loaded_source = pl.tile.gather_row(
                         source_batch, source,
-                        [pending, 0], [source_row_offset + scan_cursor, 0], [1, INDEX_DIM],
+                        [pending, 0], [source_row_offset + row_id, 0], [1, INDEX_DIM],
                     )
                     loaded_cosine = pl.tile.gather_row(
                         cosine_batch, cosine,
-                        [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
+                        [pending, 0], [row_id, 0], [1, ROPE_DIM // 2],
                     )
                     loaded_sine = pl.tile.gather_row(
                         sine_batch, sine,
-                        [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
+                        [pending, 0], [row_id, 0], [1, ROPE_DIM // 2],
                     )
                     next_pending = pending + 1
             next_scan = scan_cursor + 1
@@ -331,6 +357,20 @@ def publish_index_worker(source: pl.Tensor, weight: pl.Tensor, cosine: pl.Tensor
         next_batch_cursor = pl.yield_(final_scan)
     pl.system.barrier(pipe=pl.PipeType.ALL)
     return data_rows, scale_rows
+
+
+@pl.jit.inline
+def publish_index_worker(source: pl.Tensor, weight: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
+                         slots_matrix: pl.Tensor, data_rows: pl.Tensor, scale_rows: pl.Tensor,
+                         num_tokens: pl.Scalar[pl.INT32], page_rows: pl.Scalar[pl.INDEX],
+                         worker: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX],
+                         source_row_offset: pl.Scalar[pl.INDEX], packed_pages: pl.constexpr,
+                         owner_rows: pl.constexpr):
+    """同一物理页由同一个向量核按原 token 次序写入。"""
+    return _publish_index_worker(
+        source, weight, cosine, sine, slots_matrix, data_rows, scale_rows, num_tokens,
+        page_rows, worker, workers, source_row_offset, packed_pages, owner_rows, 0,
+    )
 
 
 @pl.jit.inline(auto_scope=False)
