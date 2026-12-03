@@ -22,7 +22,8 @@ from c2a_full_attention.hc_tail import ffn_hc
 from hc import PRE_NORM_STORE_T_TILE, hc_post, hc_pre_moe, hc_project, hc_sinkhorn
 from c2a_full_attention.hc_front import collapsed_attention_input
 from compressor import c2a_current_hidden_project, c2a_compressor_publish_native
-from decode_indexer import _select_qli_attention, prepare_score_metadata, project_index_key, publish_index_pages
+from c2a_full_attention.index_key import project_publish_key
+from decode_indexer import _select_qli_attention, prepare_score_metadata
 from lightning_indexer import idx_q_pypto
 from qkv_proj_rope import prepare_qb_input, q_norm_quant, qb_proj, kv_proj, window_publish_layout
 from sparse_attention import gather_sparse_attention_mxfp8_layout
@@ -134,10 +135,10 @@ def c2a_full_attention_program(
         c2a_compressor_publish_native(kv, gate, query_start_loc, position_ids, token_to_req_indices,
                                       state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
                                       compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache)
-        key = pl.create_tensor([capacity, INDEX_DIM], dtype=pl.BF16)
-        project_index_key(latent, index_wk, key, num_tokens, max_workers=32)
-        publish_index_pages(key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
-                           index_cache, index_cache, num_tokens, True, workers_per_group=16, owner_rows=C2A_STORAGE_ROWS)
+        project_publish_key(
+            latent, index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
+            compressed_slots, index_cache, num_tokens,
+        )
         _select_qli_attention(index_q, index_sf, weights, index_cache, index_cache, index_block_table,
                               token_to_req_indices, compressed_lens, metadata, topk_indices, num_tokens, False)
         # 稀疏 attention 才消费主 Q 和滑窗 KV，排在索引任务之后提交。
