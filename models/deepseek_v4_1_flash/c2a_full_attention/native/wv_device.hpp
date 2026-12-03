@@ -18,48 +18,6 @@ struct WvOProjArgs {
 
 #ifdef DG_DEVICE_CODE
 #include <deep_gemm/ascend.hpp>
-namespace deep_gemm::math {
-
-constexpr uint32_t kMinFP8SFExponent = 105;
-
-template <typename quant_dtype_t, typename vector_uint_t>
-__simd_callee__ inline void get_ue8m0_sf_exp(vector_uint_t& sf_exp) {
-    constexpr bool kIsFP8 = std::is_same_v<quant_dtype_t, float8_e4m3_t>;
-    constexpr bool kIsFP32 = std::is_same_v<vector_uint_t, vector_uint32_t>;
-    static_assert(kIsFP8 || is_fp4<quant_dtype_t>(), "quantized type must be E4M3 or E2M1");
-    using uint_t = std::conditional_t<kIsFP32, uint32_t, uint16_t>;
-    constexpr uint_t kMantissaBits = kIsFP32 ? 23 : 7;
-    constexpr uint_t kMantissaMask = (1u << kMantissaBits) - 1;
-    constexpr uint_t kQuantMaxMantissa = (kIsFP8 ? 3u : 2u) << (kMantissaBits - 2);
-    constexpr uint_t kQuantMaxExponent = kIsFP8 ? 8 : 2;
-    constexpr uint_t kMinSFExponent = kIsFP8 ? kMinFP8SFExponent : 1;
-    constexpr uint_t kSFOffset = (kQuantMaxExponent << kMantissaBits) - (kMantissaMask - kQuantMaxMantissa);
-
-    const auto full_mask = kIsFP32 ? asc_create_mask_b32(PAT_ALL) : asc_create_mask_b16(PAT_ALL);
-    // Equivalent to max((|x| + round) >> kMantissaBits, kMinSFExponent + kQuantMaxExponent) - kQuantMaxExponent.
-    asc_max_scalar(sf_exp, sf_exp, static_cast<uint_t>((kMinSFExponent << kMantissaBits) + kSFOffset), full_mask);
-    // Clamp first so unsigned wraparound gives a nonnegative difference.
-    asc_add_scalar(sf_exp, sf_exp, static_cast<uint_t>(-kSFOffset), full_mask);
-    asc_shiftright_scalar(sf_exp, sf_exp, kMantissaBits, full_mask);
-}
-
-template <typename vector_float_t, typename vector_uint_t>
-__simd_callee__ inline void get_ue8m0_sf_inv(vector_float_t& sf_inv, vector_uint_t sf_exp) {
-    constexpr bool kIsFP32 = std::is_same_v<vector_uint_t, vector_uint32_t>;
-    using uint_t = std::conditional_t<kIsFP32, uint32_t, uint16_t>;
-    constexpr uint_t kMantissaBits = kIsFP32 ? 23 : 7;
-    constexpr uint_t kReciprocalExponentBias = 254;
-    const auto mask = kIsFP32 ? asc_create_mask_b32(PAT_ALL) : asc_create_mask_b16(PAT_ALL);
-    vector_uint_t inverse_bits;
-    asc_duplicate_scalar(inverse_bits, kReciprocalExponentBias, mask);
-    asc_sub(inverse_bits, inverse_bits, sf_exp, mask);
-    asc_shiftleft_scalar(inverse_bits, inverse_bits, kMantissaBits, mask);
-    sf_inv = reinterpret_cast<vector_float_t&>(inverse_bits);
-}
-
-
-} // namespace deep_gemm::math
-
 namespace deep_gemm::experimental {
 
 inline constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
@@ -102,7 +60,11 @@ __simd_vf__ inline void vf_quantize_mid(__ubuf__ bfloat16_t* values, __ubuf__ ui
 
         asc_max(maxima, abs_even, abs_odd, mask_b16);
         asc_reduce_max_datablock(maxima, maxima, mask_b16);
-        math::get_ue8m0_sf_exp<float8_e4m3_t>(maxima);
+        // 与普通 WV/O 的 _requantize_o_a_panel 相同：只取 BF16 指数，
+        // E8M0 编码为 max(最大指数 - 8, 0)，组内尾数不参与选择。
+        asc_shiftright_scalar(maxima, maxima, uint16_t(7), mask_b16);
+        asc_max_scalar(maxima, maxima, uint16_t(8), mask_b16);
+        asc_add_scalar(maxima, maxima, uint16_t(-8), mask_b16);
         vector_uint8_t sf_bytes;
         asc_pack_to_low(sf_bytes, maxima);
         vector_uint16_t sf_store_indices;
@@ -111,7 +73,15 @@ __simd_vf__ inline void vf_quantize_mid(__ubuf__ bfloat16_t* values, __ubuf__ ui
         asc_scatter(output_sf, reinterpret_cast<vector_uint16_t&>(sf_bytes), sf_store_indices, sf_mask);
 
         vector_bfloat16_t inverse_table, inverse;
-        math::get_ue8m0_sf_inv(inverse_table, maxima);
+        vector_uint16_t bias, inv_bits, zero, keep;
+        asc_duplicate_scalar(bias, uint16_t(254));
+        asc_sub(inv_bits, bias, maxima, mask_b16);
+        asc_shiftleft_scalar(inv_bits, inv_bits, uint16_t(7), mask_b16);
+        asc_duplicate_scalar(zero, uint16_t(0));
+        asc_min_scalar(keep, maxima, uint16_t(1), mask_b16);
+        asc_sub(keep, zero, keep, mask_b16);
+        asc_and(inv_bits, inv_bits, keep, mask_b16);
+        inverse_table = reinterpret_cast<vector_bfloat16_t&>(inv_bits);
         asc_gather(inverse, inverse_table, group_idx);
         asc_mul(even, even, inverse, mask_b16);
         asc_mul(odd, odd, inverse, mask_b16);
@@ -122,6 +92,12 @@ __simd_vf__ inline void vf_quantize_mid(__ubuf__ bfloat16_t* values, __ubuf__ ui
         asc_bfloat162float_v2(y[2], even, mask_b16);
         asc_bfloat162float_v2(y[3], odd, mask_b16);
 
+        const auto mask_f32 = asc_create_mask_b32(PAT_ALL);
+#pragma unroll
+        for (uint32_t part = 0; part < 4; ++part) {
+            asc_max_scalar(y[part], y[part], -448.f, mask_f32);
+            asc_min_scalar(y[part], y[part], 448.f, mask_f32);
+        }
         vector_fp8_e4m3fn_t fp8[4];
         auto& fp8_u8 = reinterpret_cast<vector_uint8_t(&)[4]>(fp8);
         vector_uint8_t quantized_fp8;

@@ -320,13 +320,15 @@ def convert_legacy_fixture(source, directory):
     (directory / "manifest.json").write_text(json.dumps(spec, indent=2) + "\n")
 
 
-def _close(actual, expected, atol, rtol, fraction=0.0):
+def _close(actual, expected, atol, rtol, fraction=0.0, *, per_row=False):
     a = actual.float()
     e = expected.float()
     delta = (a - e).abs()
-    nonfinite = (~torch.isfinite(a) | ~torch.isfinite(e)).sum().item()
-    outside = (delta > atol + rtol * e.abs()).sum().item()
-    return {
+    bad_finite = ~torch.isfinite(a) | ~torch.isfinite(e)
+    bad_error = delta > atol + rtol * e.abs()
+    nonfinite = bad_finite.sum().item()
+    outside = bad_error.sum().item()
+    result = {
         "passed": nonfinite == 0 and outside <= fraction * a.numel(),
         "elements": a.numel(),
         "outside": outside,
@@ -336,6 +338,12 @@ def _close(actual, expected, atol, rtol, fraction=0.0):
         "rtol": rtol,
         "allowed_fraction": fraction,
     }
+    if per_row:
+        error_rows = bad_error.flatten(1)
+        failed = bad_finite.flatten(1).any(1) | (error_rows.sum(1) > fraction * error_rows.shape[1])
+        result["failed_rows"] = failed.nonzero(as_tuple=True)[0].tolist()
+        result["passed"] &= not result["failed_rows"]
+    return result
 
 
 def _row_bytes(name, tensor, rows=None):
@@ -488,7 +496,7 @@ def validate(directory, step, actual, previous=None):
             atol, rtol = (
                 (2.5e-5, 0.005) if name in ("next_pre_mix", "post_mix", "residual_mix") else (0.01, 1 / 128)
             )
-            checks[name] = _close(a[:active], gold[:active], atol, rtol, 0.005)
+            checks[name] = _close(a[:active], gold[:active], atol, rtol, 0.005, per_row=True)
         if previous is not None and name in touched:
             rows, before = previous[name]
             retain = ~torch.isin(rows, writes[-1][name])
