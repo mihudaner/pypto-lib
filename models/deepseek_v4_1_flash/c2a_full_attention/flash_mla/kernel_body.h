@@ -975,40 +975,22 @@ __aicore__ __forceinline__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(c
         return {job_idx, s_q_idx, num_topk_blocks, topk_length, num_orig_topk_blocks, extra_topk_length};
     };
 
+    // 相邻查询通常共享同一请求的滑窗和压缩页。每簇处理连续行，余数均分给前面的簇。
+    const uint32_t total_rows = IS_DECODE ? params.b : params.s_q;
+    const uint32_t owner = logical_block / NUM_HEAD_SPLITS;
+    const uint32_t rows_per_owner = total_rows / NUM_QUERY_OWNERS;
+    const uint32_t extra_rows = total_rows % NUM_QUERY_OWNERS;
+    const uint32_t first_row = owner * rows_per_owner + min(owner, extra_rows);
+    const uint32_t end_row = first_row + rows_per_owner + uint32_t(owner < extra_rows);
+
     auto get_first_job = [&]() __aicore__ -> OuterLoopArgs {
-        return _get_outer_loop_args(0u, (uint32_t)logical_block / NUM_HEAD_SPLITS);
+        return _get_outer_loop_args(0u, first_row);
     };
 
     auto get_next_job = [&](const OuterLoopArgs &cur_job) __aicore__ -> OuterLoopArgs {
-        uint32_t total_q;
-        if constexpr (IS_DECODE) {
-            total_q = (uint32_t)params.b;
-        } else {
-            total_q = (uint32_t)params.s_q;
-        }
-        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP;
-        if (nxt_s_q_idx >= total_q) {
-            return OuterLoopArgs {
-                cur_job.job_idx + 1,
-                0xFFFFFFFFu
-            };
-        } else {
-            return _get_outer_loop_args(
-                cur_job.job_idx + 1,
-                nxt_s_q_idx
-            );
-        }
-    };
-
-    auto have_next_job = [&](const OuterLoopArgs &cur_job) __aicore__ -> bool {
-        uint32_t total_q;
-        if constexpr (IS_DECODE) {
-            total_q = (uint32_t)params.b;
-        } else {
-            total_q = (uint32_t)params.s_q;
-        }
-        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP;
-        return nxt_s_q_idx < total_q;
+        const uint32_t next_row = cur_job.batch_or_s_q_idx + 1;
+        if (next_row >= end_row) return OuterLoopArgs{cur_job.job_idx + 1, 0xFFFFFFFFu};
+        return _get_outer_loop_args(cur_job.job_idx + 1, next_row);
     };
 
     __ubuf__ UnifiedBufferMemoryPlan* ub_buf_ptr = (__ubuf__ UnifiedBufferMemoryPlan*)0;

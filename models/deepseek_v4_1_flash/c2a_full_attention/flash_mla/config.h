@@ -120,10 +120,8 @@ static constexpr uint32_t FRACTAL_W = 16;   // In number of elements
 
 static constexpr uint32_t GRID_SHAPE = 32;
 static_assert(GRID_SHAPE % NUM_HEAD_SPLITS == 0);
-// Number of q tokens by which the outer loop advances on one AI core. With a head split the GRID_SHAPE
-// cores are paired up (core 2i and core 2i+1 handle the same q tokens), so each core only walks
-// GRID_SHAPE / NUM_HEAD_SPLITS q tokens per step
-static constexpr uint32_t Q_TOKENS_PER_JOB_STEP = GRID_SHAPE / NUM_HEAD_SPLITS;
+// 按头分片的簇共同处理一组查询。
+static constexpr uint32_t NUM_QUERY_OWNERS = GRID_SHAPE / NUM_HEAD_SPLITS;
 
 using gathered_kv_t = std::conditional_t<IS_DECODE, float8_e4m3_t, bf16>;
 struct UnifiedBufferMemoryPlan {
