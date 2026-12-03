@@ -364,7 +364,7 @@ def decode_encoder(
                         full_index_wk, full_index_norm,
                         full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj,
                         topk_indices,
-                        attention_hidden, attention_pre_mix, attention_count,
+                        attention_hidden, attention_pre_mix, attention_count, deepinfer_cache=False,
                     )
                 else:
                     reuse_source_id = (layer - 2) // 6

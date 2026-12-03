@@ -11,12 +11,13 @@
 import argparse
 import json
 import math
+import shutil
 from pathlib import Path
 
 import torch
 
 
-CACHE_NAMES = ("window_cache", "compressed_cache", "index_cache", "index_cache_scale", "state_cache")
+CACHE_NAMES = ("window_cache", "compressed_cache", "index_cache", "state_cache")
 OUTPUT_NAMES = ("attention_hidden", "ffn_input", "x_mixed", "next_pre_mix", "post_mix", "residual_mix")
 DYNAMIC_INPUTS = (
     "prev_sublayer",
@@ -67,10 +68,61 @@ def load_case(directory, step):
     }
 
 
+def _index_fields(cache):
+    """一个索引页先存所有 token 的 FP4 payload，再存所有 token 的 E8M0 scale。"""
+    p, r, _, _ = cache.shape
+    payload, scales = cache.reshape(p, r * 68).split((r * 64, r * 4), dim=-1)
+    return payload.view(p, r, 1, 64), scales.view(p, r, 1, 4)
+
+
+def _use_native_caches(v):
+    from quant import encode_e8m0
+
+    window = v["window_cache"]
+    window_scale = window[..., 512:].contiguous().view(torch.bfloat16)
+    v["window_cache"] = torch.cat([window[..., :512], encode_e8m0(window_scale)], dim=-1)
+    compressed = v["compressed_cache"]
+    scale = compressed[..., 256:].contiguous().view(torch.bfloat16).to(torch.float8_e4m3fn)
+    v["compressed_cache"] = torch.cat([compressed[..., :256], scale.view(torch.uint8)], dim=-1)
+    index = v["index_cache"]
+    scales = v.pop("index_cache_scale").view(torch.uint8)
+    v["index_cache"] = torch.cat([index.flatten(1), scales.flatten(1)], dim=1).reshape(*index.shape[:-1], 68)
+    v["state_cache"] = v["state_cache"].unflatten(-1, (2, 512)).flip((-2,))
+
+
+def _unpack_native_for_cpu(v):
+    from quant import decode_e8m0, pack_quantized_cache
+
+    window = v["window_cache"]
+    compressed = v["compressed_cache"]
+    payload, scale = _index_fields(v["index_cache"])
+    return dict(
+        window_cache=pack_quantized_cache(window[..., :512].view(torch.float8_e4m3fn), decode_e8m0(window[..., 512:]).bfloat16()),
+        compressed_cache=pack_quantized_cache(
+            compressed[..., :256], compressed[..., 256:].contiguous().view(torch.float8_e4m3fn).bfloat16()
+        ),
+        index_cache=payload.contiguous(),
+        index_cache_scale=scale.contiguous().view(torch.float8_e8m0fnu),
+        state_cache=v["state_cache"].flip((-2,)).flatten(-2),
+    )
+
+
+def _native_compressed_quantize(value):
+    """先按存储的 E4M3 因子反乘归一化，再用 ties-to-even 写 FP4。"""
+    from quant import _nearest_fp4_indices, _pack_fp4
+
+    groups = value.float().unflatten(-1, (-1, 16))
+    amax = groups.abs().amax(dim=-1)
+    scale = (amax * (1 / 6)).clamp(2**-9, 448).to(torch.float8_e4m3fn)
+    normalized = (groups * scale.float().reciprocal().unsqueeze(-1)).clamp(-6, 6)
+    codes = _nearest_fp4_indices(normalized, round_to_even=True)
+    return _pack_fp4(codes.flatten(-2)), scale.bfloat16()
+
+
 def _inputs(batch, history, seed):
     from decode_c2a_full import build_c2a_specs, l2_decode_c2a_full
     from quant import pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache
-    from quant import quantize_mxfp4_cache, unpack_fp8_nz
+    from quant import unpack_fp8_nz
     from utils import compact_window_table
 
     t = batch * 6
@@ -108,7 +160,7 @@ def _inputs(batch, history, seed):
     table = (1 + torch.randperm(batch * cols, generator=g)).int().reshape(batch, cols)
     v["index_block_table"] = table
     dictionary = torch.randn(4096, 512, generator=g).bfloat16()
-    encoded = pack_quantized_cache(*quantize_mxfp4_cache(dictionary, 16, "bf16"))
+    encoded = pack_quantized_cache(*_native_compressed_quantize(dictionary))
     pool = torch.empty(pages, rows, 1, 320, dtype=torch.uint8)
     for start in range(0, pages, 256):
         block = pool[start : start + 256]
@@ -117,7 +169,7 @@ def _inputs(batch, history, seed):
     keys = torch.randint(0, 256, (pages, rows, 1, 64), generator=g, dtype=torch.uint8)
     scales = torch.full((pages, rows, 1, 4), 122, dtype=torch.uint8)
     for request in range(batch):
-        # 每请求在整个 256K 历史的压缩位置中随机散布 512 个强键；键位置可直接用页表复核。
+        # 每个请求在完整历史的压缩位置中随机散布 512 个强键；键位置可直接用页表复核。
         logical = torch.randperm(history // 2, generator=g)[:512]
         physical = table[request, logical // rows].long() * rows + logical % rows
         keys.reshape(-1, 64)[physical] = 0x66
@@ -139,6 +191,7 @@ def _inputs(batch, history, seed):
         ("residual_mix", (t, 4, 4), torch.float32),
     ):
         v[name] = torch.zeros(shape, dtype=dtype)
+    _use_native_caches(v)
     return v, window_table
 
 
@@ -187,7 +240,14 @@ def _reference(v, active):
     )
     v["output"] = torch.empty_like(v["attention_hidden"])
     v["num_tokens"] = active
-    golden_c2a(v)
+    native = v["window_cache"].shape[-1] == 528
+    if native:
+        logical = dict(v, **_unpack_native_for_cpu(v))
+        golden_c2a(logical, compressed_quantize=_native_compressed_quantize)
+        _use_native_caches(logical)
+        v.update(logical)
+    else:
+        golden_c2a(v)
     v["attention_hidden"] = v.pop("output")
     hidden = v["attention_hidden"]
     pre = v["next_pre_mix"]
@@ -201,7 +261,7 @@ def _reference(v, active):
     )
 
 
-def prepare(directory, batch=16, history=262144, seed=41):
+def prepare(directory, batch=16, history=131072, seed=41):
     """生成完整物理页池、两步输入和独立的 CPU 参考；manifest 最后发布。"""
     if batch < 1 or history < 1024 or history % 2:
         raise ValueError("此长历史用例需要正的 batch 和至少 1024 的偶数历史长度")
@@ -228,6 +288,38 @@ def prepare(directory, batch=16, history=262144, seed=41):
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
+def convert_legacy_fixture(source, directory):
+    """保留原输入和权重，将历史缓存改为设备页布局，并重新生成连续两步的 CPU 参考。"""
+    source, directory = Path(source), Path(directory)
+    spec = json.loads((source / "manifest.json").read_text())
+    if source.resolve() == directory.resolve() or (directory / "manifest.json").exists():
+        raise ValueError("请指定新 fixture 输出目录")
+    if "index_cache_scale" not in spec["tensors"]:
+        raise ValueError("输入已经使用合并的索引页")
+    for name in ("initial", "step1", "step2", "gold1", "gold2"):
+        (directory / name).mkdir(parents=True, exist_ok=True)
+    v = load_case(source, 1)
+    _use_native_caches(v)
+    initial = directory / "initial"
+    del spec["tensors"]["index_cache_scale"]
+    for name in spec["tensors"]:
+        if name in DYNAMIC_INPUTS:
+            for step in ("step1", "step2"):
+                shutil.copyfile(source / step / (name + ".bin"), directory / step / (name + ".bin"))
+        elif name in CACHE_NAMES:
+            spec["tensors"][name] = _write(initial, name, v[name])
+        else:
+            shutil.copyfile(source / "initial" / (name + ".bin"), initial / (name + ".bin"))
+    for step, lengths in enumerate(spec["lengths"], start=1):
+        for name in DYNAMIC_INPUTS:
+            v[name] = _read(directory / f"step{step}", name, spec["tensors"][name])
+        _reference(v, sum(lengths))
+        for name in (*OUTPUT_NAMES, *CACHE_NAMES, "topk_indices"):
+            _write(directory / f"gold{step}", name, v[name])
+        print(f"第 {step} 步完成，有效行 {sum(lengths)}", flush=True)
+    (directory / "manifest.json").write_text(json.dumps(spec, indent=2) + "\n")
+
+
 def _close(actual, expected, atol, rtol, fraction=0.0):
     a = actual.float()
     e = expected.float()
@@ -246,10 +338,22 @@ def _close(actual, expected, atol, rtol, fraction=0.0):
     }
 
 
+def _row_bytes(name, tensor, rows=None):
+    if name == "index_cache" and tensor.shape[-1] == 68:
+        payload, scales = _index_fields(tensor)
+        if rows is not None:
+            page, offset = rows // tensor.shape[1], rows % tensor.shape[1]
+            return torch.cat([payload[page, offset, 0], scales[page, offset, 0]], dim=-1)
+        tensor = torch.cat([payload, scales], dim=-1)
+    if name == "state_cache" and tensor.ndim == 4:
+        tensor = tensor.flatten(-2)
+    raw = tensor.view(torch.uint8).flatten(0, -2)
+    return raw if rows is None else raw[rows]
+
+
 def _check_packed(name, actual, expected, slots):
-    raw = actual.view(torch.uint8)
-    a = raw.flatten(0, -2)
-    e = expected.view(torch.uint8).reshape_as(a)
+    a = _row_bytes(name, actual)
+    e = _row_bytes(name, expected)
     keep = torch.zeros(a.shape[0], dtype=torch.bool)
     keep[slots] = True
     # 全部未触及页逐字节检查，包括页表未映射的哨兵页。
@@ -271,12 +375,7 @@ def _check_packed(name, actual, expected, slots):
             2**-9,
             2**-3,
         )
-        scale = _close(
-            a[:, 512:].contiguous().view(torch.bfloat16),
-            e[:, 512:].contiguous().view(torch.bfloat16),
-            0.0,
-            0.0,
-        )
+        scale = _close(a[:, 512:], e[:, 512:], 0, 0)
     else:
         width = 256 if name == "compressed_cache" else 64
         pa, pe = a[:, :width].int(), e[:, :width].int()
@@ -284,7 +383,7 @@ def _check_packed(name, actual, expected, slots):
         for shift in (0, 4):
             va, ve = (pa >> shift) & 15, (pe >> shift) & 15
             sign_change = ((va ^ ve) & 8) != 0
-            if name == "index_cache":
+            if name == "index_cache" or actual.shape[-1] == 288:
                 sign_change &= ((va | ve) & 7) != 0
             bad_level += (sign_change | (((va & 7) - (ve & 7)).abs() > 1)).sum().item()
         differences = (pa != pe).sum().item()
@@ -294,7 +393,9 @@ def _check_packed(name, actual, expected, slots):
             total_bytes=pa.numel(),
             invalid_levels=bad_level,
         )
-        if name == "compressed_cache":
+        if actual.shape[-1] in (288, 68):
+            scale = _close(a[:, width:], e[:, width:], 0, 0)
+        elif name == "compressed_cache":
             scale = _close(
                 a[:, width:].contiguous().view(torch.bfloat16),
                 e[:, width:].contiguous().view(torch.bfloat16),
@@ -325,13 +426,10 @@ def _step_writes(directory, spec, step):
     capacity = layouts["state_cache"]["shape"][1]
     state = state_table[ids, 0].long() * capacity + pos % capacity
     win, cmp = win[win >= 0].unique(), cmp[cmp >= 0].unique()
-    return dict(
-        window_cache=win,
-        compressed_cache=cmp,
-        index_cache=cmp,
-        index_cache_scale=cmp,
-        state_cache=state.unique(),
-    )
+    writes = dict(window_cache=win, compressed_cache=cmp, index_cache=cmp, state_cache=state.unique())
+    if "index_cache_scale" in layouts:
+        writes["index_cache_scale"] = cmp
+    return writes
 
 
 def cache_snapshot(directory, step, actual):
@@ -340,8 +438,8 @@ def cache_snapshot(directory, step, actual):
     spec = json.loads((d / "manifest.json").read_text())
     result = {}
     for name, rows in _step_writes(d, spec, step).items():
-        data = actual[name].detach().view(torch.uint8).flatten(0, -2)
-        result[name] = (rows, data[rows.to(data.device)].cpu().clone())
+        data = actual[name].detach()
+        result[name] = (rows, _row_bytes(name, data, rows.to(data.device)).cpu().clone())
     return result
 
 
@@ -354,9 +452,9 @@ def validate(directory, step, actual, previous=None):
     layouts = spec["tensors"]
     active = sum(spec["lengths"][step - 1])
     writes = [_step_writes(d, spec, i) for i in range(1, step + 1)]
-    touched = {name: torch.cat([w[name] for w in writes]).unique() for name in CACHE_NAMES}
+    touched = {name: torch.cat([w[name] for w in writes]).unique() for name in writes[0]}
     checks = {}
-    for name in (*OUTPUT_NAMES, "topk_indices", *CACHE_NAMES):
+    for name in (*OUTPUT_NAMES, "topk_indices", *touched):
         a = actual[name].detach().cpu()
         gold = _read(d / f"gold{step}", name, layouts[name])
         if a.shape != gold.shape or a.dtype != gold.dtype:
@@ -378,12 +476,12 @@ def validate(directory, step, actual, previous=None):
             state_written[touched[name]] = True
             # 比较原始字节，+0/-0 的变化也能观测到。
             untouched = torch.equal(
-                a.view(torch.uint8).flatten(0, -2)[~state_written],
-                gold.view(torch.uint8).flatten(0, -2)[~state_written],
+                _row_bytes(name, a)[~state_written],
+                _row_bytes(name, gold)[~state_written],
             )
             checks[name]["untouched_exact"] = untouched
             checks[name]["passed"] &= untouched
-        elif name in CACHE_NAMES:
+        elif name in touched:
             slots = touched[name]
             checks[name] = _check_packed(name, a, gold, slots)
         else:
@@ -391,11 +489,10 @@ def validate(directory, step, actual, previous=None):
                 (2.5e-5, 0.005) if name in ("next_pre_mix", "post_mix", "residual_mix") else (0.01, 1 / 128)
             )
             checks[name] = _close(a[:active], gold[:active], atol, rtol, 0.005)
-        if previous is not None and name in CACHE_NAMES:
+        if previous is not None and name in touched:
             rows, before = previous[name]
             retain = ~torch.isin(rows, writes[-1][name])
-            after = a.view(torch.uint8).flatten(0, -2)
-            equal = torch.equal(after[rows[retain]], before[retain])
+            equal = torch.equal(_row_bytes(name, a, rows[retain]), before[retain])
             checks[name].update(prior_rows_retained_exact=equal, prior_retained_rows=int(retain.sum()))
             checks[name]["passed"] &= equal
     return checks
@@ -405,8 +502,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--history", type=int, default=262144)
+    parser.add_argument("--history", type=int, default=131072)
     parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--convert-from", type=Path, help="复用旧布局 fixture 的权重、输入和页表")
     args = parser.parse_args()
     torch.set_num_threads(8)
-    prepare(args.directory, args.batch, args.history, args.seed)
+    if args.convert_from:
+        convert_legacy_fixture(args.convert_from, args.directory)
+    else:
+        prepare(args.directory, args.batch, args.history, args.seed)

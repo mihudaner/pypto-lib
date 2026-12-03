@@ -21,7 +21,7 @@ ARGUMENTS = tuple(
     hc_attn_fn hc_attn_scale hc_attn_base attn_norm_weight
     wq_a wq_a_scale q_norm_weight wq_b wq_b_scale wkv wkv_scale kv_norm_weight
     attn_sink wo_a wo_a_scale wo_b wo_b_scale rope_cos rope_sin window_slots window_indices
-    window_cache compressed_cache token_to_req_indices compressed_lens index_cache index_cache_scale
+    window_cache compressed_cache token_to_req_indices compressed_lens index_cache
     index_block_table position_ids compressed_rope_cos compressed_rope_sin compressor_wkv compressor_wgate
     query_start_loc state_block_table state_cache compressor_norm_weight compressed_slots
     index_wk index_norm_weight index_wq_b index_wq_b_scale index_weights_proj topk_indices
@@ -29,7 +29,7 @@ ARGUMENTS = tuple(
     attention_hidden ffn_input x_mixed next_pre_mix post_mix residual_mix
 """.split()
 )
-CACHES = ("window_cache", "compressed_cache", "index_cache", "index_cache_scale", "state_cache")
+CACHES = ("window_cache", "compressed_cache", "index_cache", "state_cache")
 OUTPUTS = (
     "topk_indices",
     "attention_hidden",
@@ -121,8 +121,6 @@ class C2AFullAttention:
                 or args["state_block_table"].shape[0] != batches
             ):
                 raise ValueError("请求页表与 query_start_loc 的 batch 容量不匹配")
-            if args["index_cache"].shape[:3] != args["index_cache_scale"].shape[:3]:
-                raise ValueError("Indexer K 与 scale 的分页存储形状不匹配")
             for start, end, name in spans:
                 if name in _WRITABLE and any(
                     other != name and start < y and x < end for x, y, other in spans

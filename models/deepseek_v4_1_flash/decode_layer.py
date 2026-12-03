@@ -198,7 +198,7 @@ def l2_decode_layer(
                 index_wq_b, index_wq_b_scale, index_weights_proj,
                 topk_indices,
                 attention_hidden, attention_pre_mix,
-                attention_num_tokens,
+                attention_num_tokens, deepinfer_cache=False,
             )
         else:
             decode_c2a_reuse(

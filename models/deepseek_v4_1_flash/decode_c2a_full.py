@@ -24,14 +24,14 @@ from config import (
     WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
 from compressor import STATE_WIDTH, c2a_compressor_project
-from compressor import c2a_compressor_publish
+from compressor import c2a_compressor_publish_layout
 from hc import hc_head_norm, hc_project, hc_sinkhorn
 from qkv_proj_rope import (
     DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE,
-    qkv_quant, q_proj_rope, kv_proj, window_publish,
+    qkv_quant, qa_proj, q_norm_quant, qb_proj, kv_proj, window_publish_layout,
 )
 from o_proj import DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS, o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post
-from sparse_attention import gather_sparse_attention_mxfp8
+from sparse_attention import gather_sparse_attention_mxfp8_layout
 from decode_indexer import decode_c2a_indexer, prepare_score_metadata
 
 # model config
@@ -59,6 +59,43 @@ RATIO = 2
 
 
 @pl.jit.inline(auto_scope=False)
+def _project_c2a_qkv(
+    payload: pl.Tensor, scales: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor,
+    q_norm_weight: pl.Tensor, wq_b: pl.Tensor, wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
+    qr: pl.Tensor, query: pl.Tensor, kv: pl.Tensor, qb_payload: pl.Tensor, qb_scales: pl.Tensor,
+    active: pl.Scalar[pl.INT32], q_m: pl.constexpr, qa_n: pl.constexpr, qa_k: pl.constexpr,
+    kv_m: pl.constexpr,
+):
+    padded_rows = pl.tensor.dim(payload, 0)
+    projected = pl.create_tensor([padded_rows, Q_LORA], dtype=pl.BF16)
+    projected = qa_proj(payload, wq_a, scales, wq_a_scale, projected, active, 32, q_m, qa_n, qa_k)
+    q_norm_quant(projected, q_norm_weight, qr, qb_payload, qb_scales, active)
+    qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, query, cosine, sine,
+            active, LOCAL_H * HEAD_DIM, 0, q_m, 256, 128, 32)
+    kv_proj(payload, scales, wkv, wkv_scale, kv, active,
+            m_tile=kv_m, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True)
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_c2a_output(
+    attn_payload: pl.Tensor, attn_scales: pl.Tensor, wo_a: pl.Tensor, wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor, wo_b_scale: pl.Tensor, x_hc: pl.Tensor, post_mix: pl.Tensor,
+    residual_mix: pl.Tensor, output: pl.Tensor, tokens: pl.Scalar[pl.INDEX],
+    num_tokens: pl.Scalar[pl.INT32], padded_rows: pl.Scalar[pl.INDEX], tile_m: pl.constexpr,
+):
+    oa_payload, oa_scales = o_proj_a_mxfp8(
+        attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
+        tile_m, O_A_N_TILE, O_A_K_TILE, tile_m, O_PROJ_MAX_WORKERS,
+    )
+    o_proj_b_mxfp8_hc_post(
+        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, output,
+        tile_m, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+    )
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
 def decode_c2a_full(
     x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
@@ -83,12 +120,12 @@ def decode_c2a_full(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_cache: pl.Tensor,
+    compressed_cache: pl.Tensor,
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
-    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0],
+    index_cache: pl.Tensor,
+    index_cache_scale: pl.Tensor,
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -97,7 +134,7 @@ def decode_c2a_full(
     compressor_wgate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
+    state_cache: pl.Tensor,
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
@@ -109,6 +146,7 @@ def decode_c2a_full(
     output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
+    deepinfer_cache: pl.constexpr = False,
 ):
     metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
     tokens = pl.tensor.dim(x_hc, 0)
@@ -121,25 +159,26 @@ def decode_c2a_full(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales, proj_payload_padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
-    qb_payload, qb_scales = q_proj_rope(
-        proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 32,
-        DECODE_Q_M_TILE, 256, 128, 32,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens, m_tile=80, n_tile=64, k_tile=256, max_workers=32, prefetch_four_panels=True,
-    )
-    window_publish(
+    proj_payload, proj_scales, padded_rows = qkv_quant(x_norm, num_tokens, row_tile=DECODE_Q_M_TILE)
+    qb_payload = pl.create_tensor([padded_rows, Q_LORA], dtype=pl.FP8E4M3FN)
+    qb_scales = pl.create_tensor([1, padded_rows * (Q_LORA // MX_GROUP)], dtype=pl.FP8E8M0)
+    # 16 个请求各有 6 个当前 token，一块覆盖完整的 M 维，权重只扫一遍。
+    if deepinfer_cache and tokens == 96:
+        _project_c2a_qkv(
+            proj_payload, proj_scales, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+            wkv, wkv_scale, rope_cos, rope_sin, qr, query, kv_projection, qb_payload, qb_scales,
+            num_tokens, 96, 64, 128, 96,
+        )
+    else:
+        _project_c2a_qkv(
+            proj_payload, proj_scales, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+            wkv, wkv_scale, rope_cos, rope_sin, qr, query, kv_projection, qb_payload, qb_scales,
+            num_tokens, DECODE_Q_M_TILE, DECODE_QA_N_TILE, DECODE_QA_K_TILE, 80,
+        )
+    window_publish_layout(
         kv_projection, kv_norm_weight, rope_cos, rope_sin,
         window_slots, window_cache,
-        num_tokens,
+        num_tokens, deepinfer_cache=deepinfer_cache,
     )
 
     compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
@@ -149,34 +188,40 @@ def decode_c2a_full(
         n_tile=64, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c2a_compressor_publish(
+    c2a_compressor_publish_layout(
         compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
         state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
         compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request",
+        deepinfer_cache=deepinfer_cache,
     )
 
     decode_c2a_indexer(
         x_norm, qb_payload, qb_scales, latent, index_wk, index_norm_weight, index_wq_b, index_wq_b_scale,
         index_weights_proj, rope_cos, rope_sin, compressed_rope_cos, compressed_rope_sin,
         compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
-        compressed_lens, metadata, topk_indices, num_tokens,
+        compressed_lens, metadata, topk_indices, num_tokens, packed_pages=deepinfer_cache,
     )
 
-    padded_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
-    attn_payload = pl.create_tensor([padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
-    attn_scales = pl.create_tensor([padded_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
-    gather_sparse_attention_mxfp8(
+    attn_rows = (tokens + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
+    if deepinfer_cache and tokens == 96:
+        attn_rows = tokens
+    attn_payload = pl.create_tensor([attn_rows, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+    attn_scales = pl.create_tensor([attn_rows, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
+    gather_sparse_attention_mxfp8_layout(
         query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys=INDEX_TOPK,
+        attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, attn_rows, num_tokens, compressed_keys=INDEX_TOPK,
+        deepinfer_cache=deepinfer_cache,
     )
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        attn_payload, attn_scales, wo_a, wo_a_scale, tokens, num_tokens, padded_rows,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, output,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
-    )
+    if deepinfer_cache and tokens == 96:
+        _project_c2a_output(
+            attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, x_hc, post_mix,
+            residual_mix, output, tokens, num_tokens, attn_rows, 96,
+        )
+    else:
+        _project_c2a_output(
+            attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, x_hc, post_mix,
+            residual_mix, output, tokens, num_tokens, attn_rows, DECODE_O_M_TILE,
+        )
     return output, next_pre_mix
 
 
@@ -266,7 +311,7 @@ def l2_decode_c2a_full(
         index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
         topk_indices,
         output, next_pre_mix,
-        num_tokens,
+        num_tokens, deepinfer_cache=False,
     )
 
 
@@ -365,7 +410,7 @@ def l3_decode_c2a_full(
     )
 
 
-def _golden_c2a_publish(t, x, qr):
+def _golden_c2a_publish(t, x, qr, compressed_quantize=None):
     """Publish ratio-2 compressed KV and index keys, then select the compressed rows."""
     import torch
     from functools import partial
@@ -385,7 +430,8 @@ def _golden_c2a_publish(t, x, qr):
     # Compressed KV publication.
     rotated = golden_rope_tail(latent, t["compressed_rope_cos"], t["compressed_rope_sin"])
     compressed_slots = t["compressed_slots"].masked_fill(~publish, -1)
-    compressed_quantize = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="bf16")
+    if compressed_quantize is None:
+        compressed_quantize = partial(quantize_mxfp4_cache, group_size=CMP_GROUP, scale_format="bf16")
     compressed_cache, compressed_cache_scale = _publish_quantized_cache(
         t["compressed_cache"], t["compressed_cache_scale"], rotated, compressed_slots, compressed_quantize,
     )
@@ -405,7 +451,7 @@ def _golden_c2a_publish(t, x, qr):
     return compressed_cache, compressed_cache_scale, index_cache, index_cache_scale, state_cache, topk_indices
 
 
-def golden_c2a(tensors, mode="full"):
+def golden_c2a(tensors, mode="full", *, compressed_quantize=None):
     """Compute HC pre, C2A attention, cache updates, and HC post."""
     import torch
     from hc import golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
@@ -442,7 +488,7 @@ def golden_c2a(tensors, mode="full"):
     )
 
     if mode == "full":
-        published = _golden_c2a_publish(t, x, qr)
+        published = _golden_c2a_publish(t, x, qr, compressed_quantize)
         compressed_cache, compressed_cache_scale, index_cache, index_cache_scale, state_cache, topk_indices = published
 
     else:

@@ -1219,7 +1219,7 @@ def _sparse_gather_raw(
         source = pl.tensor.view(
             cache, [32, row_bytes], offsets=[pl.cast(first, pl.INDEX), 0], steps=[step, 1]
         )
-        _run = pl.tile.gather_row(raw_half, source, [0, 0], [0, 0], [32, row_bytes])
+        _run = pl.tile.gather_row(raw_half, source, [0, 0], [0, 0], [32, ((row_bytes + 31) // 32) * 32], valid_shape=[32, row_bytes])
     else:
         for row in pl.range(0, 32, 2):
             a = pl.tensor.read(indices, [token, key_offset + row])
@@ -1234,14 +1234,14 @@ def _sparse_gather_raw(
                     steps=[pl.cast(hi - lo, pl.INDEX), 1],
                 )
                 raw_pair = pl.tile.slice(raw_half, [2, WINDOW_CACHE_BYTES], [row, 0])
-                _pair = pl.tile.gather_row(raw_pair, source_pair, [0, 0], [0, 0], [2, row_bytes])
+                _pair = pl.tile.gather_row(raw_pair, source_pair, [0, 0], [0, 0], [2, ((row_bytes + 31) // 32) * 32], valid_shape=[2, row_bytes])
             else:
                 if a >= 0:
                     raw_a = pl.tile.slice(raw_half, [1, WINDOW_CACHE_BYTES], [row, 0])
-                    _a = pl.tile.gather_row(raw_a, cache, [0, 0], [pl.cast(a, pl.INDEX), 0], [1, row_bytes])
+                    _a = pl.tile.gather_row(raw_a, cache, [0, 0], [pl.cast(a, pl.INDEX), 0], [1, ((row_bytes + 31) // 32) * 32], valid_shape=[1, row_bytes])
                 if b >= 0:
                     raw_b = pl.tile.slice(raw_half, [1, WINDOW_CACHE_BYTES], [row + 1, 0])
-                    _b = pl.tile.gather_row(raw_b, cache, [0, 0], [pl.cast(b, pl.INDEX), 0], [1, row_bytes])
+                    _b = pl.tile.gather_row(raw_b, cache, [0, 0], [pl.cast(b, pl.INDEX), 0], [1, ((row_bytes + 31) // 32) * 32], valid_shape=[1, row_bytes])
     return raw
 
 
@@ -1263,6 +1263,7 @@ def _sparse_decode_chunk(
     key_offset: pl.Scalar[pl.INDEX],
     raw_offset: pl.Scalar[pl.INDEX],
     fp4: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
 ):
     """Native packed-cache conversion into the padded NZ transfer tile."""
     if fp4:
@@ -1274,6 +1275,8 @@ def _sparse_decode_chunk(
     scale_flat = pl.tile.reshape(
         pl.tile.reinterpret_view(raw, pl.UINT16), [SPARSE_RAW_BUFFER_ROW_TILE * WINDOW_CACHE_BYTES // 2]
     )
+    raw_bytes = pl.tile.reshape(raw, [SPARSE_RAW_BUFFER_ROW_TILE * WINDOW_CACHE_BYTES])
+    e4m3 = pl.tile.reinterpret_view(pl.tile.reinterpret_view(raw_bytes, pl.INT8), pl.FP8E4M3FN)
     id_words = pl.tile.reshape(pl.tile.reinterpret_view(ids, pl.UINT16), [SPARSE_RAW_BUFFER_ROW_TILE * 2])
     with pl.reg_scope(auto_sync=False):
         full = pl.reg.full_mask(lanes=128)
@@ -1291,7 +1294,14 @@ def _sparse_decode_chunk(
             if fp4:
                 # One aligned load covers all 32 scale words; vselr expands
                 # the four groups of eight scales entirely in registers.
-                scale_codes = pl.reg.load(scale_flat, scale, lanes=128)
+                if deepinfer_cache:
+                    # 前 32 个字节是存储的 E4M3 分组 scale，直接在寄存器中展开。
+                    encoded_scales = pl.reg.load(e4m3, source + 256, lanes=128)
+                    wide_scales = pl.reg.convert(encoded_scales, dtype=pl.FP32)
+                    bf_scales = pl.reg.convert(wide_scales, dtype=pl.BF16, rounding="R", saturate=False)
+                    scale_codes = pl.reg.interpret_cast(bf_scales, dtype=pl.UINT16)
+                else:
+                    scale_codes = pl.reg.load(scale_flat, scale, lanes=128)
                 for chunk in pl.unroll(4):
                     destination = row * 16 + chunk * (SPARSE_RAW_ROW_TILE + 1) * 128
                     packed = pl.reg.load(payload, source + chunk * 64, lanes=64)
@@ -1307,7 +1317,19 @@ def _sparse_decode_chunk(
             else:
                 # The FP8 scales occupy the last 16 words of the raw row.
                 # Load the aligned 128-word window ending at the row boundary.
-                scale_codes_fp8 = pl.reg.load(scale_flat, scale - 112, lanes=128)
+                if deepinfer_cache:
+                    # UB 中从 32 字节对齐地址加载，将 UE8M0 还原为 BF16。
+                    scale_index_base = 96
+                    exponent_bytes = pl.reg.load(raw_bytes, source + 416, lanes=128)
+                    exponent_words = pl.reg.convert(exponent_bytes, dtype=pl.UINT16)
+                    scale_codes_fp8 = pl.reg.shift_lefts(exponent_words, 7, full)
+                    underflow = pl.reg.compares(exponent_words, 0, full, predicate="eq")
+                    nan = pl.reg.compares(exponent_words, 255, full, predicate="eq")
+                    scale_codes_fp8 = pl.reg.select(underflow, pl.reg.broadcast(64, lanes=128, dtype=pl.UINT16), scale_codes_fp8)
+                    scale_codes_fp8 = pl.reg.select(nan, pl.reg.broadcast(32704, lanes=128, dtype=pl.UINT16), scale_codes_fp8)
+                else:
+                    scale_index_base = 112
+                    scale_codes_fp8 = pl.reg.load(scale_flat, scale - 112, lanes=128)
                 for chunk in pl.hardware_loop(4):
                     destination = row * 16 + chunk * (SPARSE_RAW_ROW_TILE + 1) * 128
                     encoded = pl.reg.load(payload, source + chunk * 128, lanes=128)
@@ -1318,7 +1340,7 @@ def _sparse_decode_chunk(
                     scales = pl.reg.interpret_cast(
                         pl.reg.gather_lanes(
                             scale_codes_fp8,
-                            pl.reg.adds(group_indices, pl.cast(112 + chunk * 4, pl.UINT16), full),
+                            pl.reg.adds(group_indices, pl.cast(scale_index_base + chunk * 4, pl.UINT16), full),
                         ),
                         dtype=pl.BF16,
                     )
@@ -1808,6 +1830,7 @@ def _sparse_gather_half(
     part: pl.Scalar[pl.INDEX],
     half: pl.Scalar[pl.INDEX],
     lane: pl.Scalar[pl.INDEX],
+    deepinfer_cache: pl.constexpr,
 ):
     slot = (ordinal * 2 + half) % SPARSE_RAW_SLOTS
     event = SPARSE_EV_RAW_BASE + slot
@@ -1816,7 +1839,7 @@ def _sparse_gather_half(
     if part == 0:
         _ids_w = pl.tile.gather_row(ids, window_indices, [slot, 0], [token, col], [1, SPARSE_GATHER_ROW_TILE])
         _raw_w = _sparse_gather_raw(
-            window, window_indices, raw, token, col, slot * SPARSE_GATHER_ROW_TILE, WINDOW_CACHE_BYTES
+            window, window_indices, raw, token, col, slot * SPARSE_GATHER_ROW_TILE, 528 if deepinfer_cache else WINDOW_CACHE_BYTES,
         )
     else:
         ccol = (part - 1) * SPARSE_PART_TILE + col
@@ -1824,13 +1847,7 @@ def _sparse_gather_half(
             ids, compressed_indices, [slot, 0], [token, ccol], [1, SPARSE_GATHER_ROW_TILE]
         )
         _raw_c = _sparse_gather_raw(
-            compressed,
-            compressed_indices,
-            raw,
-            token,
-            ccol,
-            slot * SPARSE_GATHER_ROW_TILE,
-            COMPRESSED_CACHE_BYTES,
+            compressed, compressed_indices, raw, token, ccol, slot * SPARSE_GATHER_ROW_TILE, 288 if deepinfer_cache else COMPRESSED_CACHE_BYTES,
         )
     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, event)
 
@@ -1866,6 +1883,7 @@ def _sparse_dequant_half(
     part: pl.Scalar[pl.INDEX],
     half: pl.Scalar[pl.INDEX],
     lane: pl.Scalar[pl.INDEX],
+    deepinfer_cache: pl.constexpr,
 ):
     slot = (ordinal * 2 + half) % SPARSE_RAW_SLOTS
     event = SPARSE_EV_RAW_BASE + slot
@@ -1874,15 +1892,15 @@ def _sparse_dequant_half(
     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, event)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_NZ_LO)
     if part == 0:
-        _lo_w = _sparse_decode_chunk(raw, ids, nz_lo, raw_offset, raw_offset, False)
+        _lo_w = _sparse_decode_chunk(raw, ids, nz_lo, raw_offset, raw_offset, False, deepinfer_cache)
     else:
-        _lo_c = _sparse_decode_chunk(raw, ids, nz_lo, raw_offset, raw_offset, True)
+        _lo_c = _sparse_decode_chunk(raw, ids, nz_lo, raw_offset, raw_offset, True, deepinfer_cache)
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_NZ_LO)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, SPARSE_EV_NZ_HI)
     if part == 0:
-        _hi_w = _sparse_decode_chunk(raw, ids, nz_hi, raw_offset + 16, raw_offset + 16, False)
+        _hi_w = _sparse_decode_chunk(raw, ids, nz_hi, raw_offset + 16, raw_offset + 16, False, deepinfer_cache)
     else:
-        _hi_c = _sparse_decode_chunk(raw, ids, nz_hi, raw_offset + 16, raw_offset + 16, True)
+        _hi_c = _sparse_decode_chunk(raw, ids, nz_hi, raw_offset + 16, raw_offset + 16, True, deepinfer_cache)
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, SPARSE_EV_NZ_HI)
     # Raw payload is retired once both register decodes have consumed it.
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, event)
@@ -1897,8 +1915,8 @@ def _sparse_dequant_half(
 
 @pl.jit.inline(auto_scope=False)
 def _sparse_compressed_vector_body(
-    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window: pl.Tensor,
+    compressed: pl.Tensor,
     window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
     compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
@@ -1918,6 +1936,7 @@ def _sparse_compressed_vector_body(
     fused: pl.constexpr,
     padded_rows: pl.Scalar[pl.INDEX],
     whole_queries: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
 ):
     p: pl.Tile[[LOCAL_H, SPARSE_PART_TILE], pl.BF16, pl.MemRef("compressed_p"), pl.Mem.Mat] = pl.tile.create(
         [LOCAL_H, SPARSE_PART_TILE], pl.BF16, target_memory=pl.Mem.Mat
@@ -2058,7 +2077,7 @@ def _sparse_compressed_vector_body(
                             gather_token,
                             gather_part,
                             0,
-                            lane,
+                            lane, deepinfer_cache,
                         )
                     if tick >= 1 and tick - 1 < tiles:
                         kv_first: pl.Tile[
@@ -2076,7 +2095,7 @@ def _sparse_compressed_vector_body(
                             previous_ordinal,
                             previous_part,
                             0,
-                            lane,
+                            lane, deepinfer_cache,
                         )
                 else:
                     if tick >= 3 and tick - 3 < tiles:
@@ -2150,7 +2169,7 @@ def _sparse_compressed_vector_body(
                     gather_token,
                     gather_part,
                     1,
-                    lane,
+                    lane, deepinfer_cache,
                 )
             if tick >= 1 and tick - 1 < tiles:
                 kv_second: pl.Tile[
@@ -2168,7 +2187,7 @@ def _sparse_compressed_vector_body(
                     previous_ordinal,
                     previous_part,
                     1,
-                    lane,
+                    lane, deepinfer_cache,
                 )
                 pl.system.set_intra_block(
                     pl.cast(slot + SPARSE_FLAG_KV_READY, pl.INT32), pipe=pl.PipeType.MTE3
@@ -2371,15 +2390,15 @@ def _sparse_compressed_vector(
     pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE, "dual_aiv_dispatch": True})
     output, partial, stats, flags, plan, _unused = _sparse_compressed_vector_body(
         window, compressed, window_indices, compressed_indices, sink, output, partial, stats, flags, plan,
-        num_tokens, balanced, parts, syncall_merge, compact, output, sink, sink, False, 0, False,
+        num_tokens, balanced, parts, syncall_merge, compact, output, sink, sink, False, 0, False, False,
     )
     return output, partial, stats, flags, plan
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def _sparse_mxfp8_vector(
-    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window: pl.Tensor,
+    compressed: pl.Tensor,
     window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
     compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
@@ -2398,6 +2417,7 @@ def _sparse_mxfp8_vector(
     rope_sin: pl.Tensor[[SPARSE_TRIG_ROWS_DYN, 32], pl.FP32],
     padded_rows: pl.Scalar[pl.INDEX],
     whole_queries: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE, "dual_aiv_dispatch": True})
     schedule = balanced
@@ -2405,7 +2425,7 @@ def _sparse_mxfp8_vector(
         schedule = pl.cast(0, pl.INT32)
     output, partial, stats, flags, plan, scales = _sparse_compressed_vector_body(
         window, compressed, window_indices, compressed_indices, sink, output, partial, stats, flags, plan,
-        num_tokens, schedule, parts, syncall_merge, compact, scales, rope_cos, rope_sin, True, padded_rows, whole_queries,
+        num_tokens, schedule, parts, syncall_merge, compact, scales, rope_cos, rope_sin, True, padded_rows, whole_queries, deepinfer_cache,
     )
     return output, partial, stats, flags, plan, scales
 
@@ -2455,8 +2475,8 @@ def _sparse_compressed_group(
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def _sparse_mxfp8_group(
     query: pl.Tensor[[SPARSE_QUERY_ROWS_DYN, HEAD_DIM], pl.BF16],
-    window: pl.Tensor[[SPARSE_WINDOW_ROWS_DYN, WINDOW_CACHE_BYTES], pl.UINT8],
-    compressed: pl.Tensor[[SPARSE_COMPRESSED_ROWS_DYN, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window: pl.Tensor,
+    compressed: pl.Tensor,
     window_indices: pl.Tensor[[SPARSE_WINDOW_INDEX_ROWS_DYN, WINDOW_KEYS], pl.INT32],
     compressed_indices: pl.Tensor[[SPARSE_COMPRESSED_INDEX_ROWS_DYN, INDEX_TOPK], pl.INT32],
     sink: pl.Tensor[[1, LOCAL_H], pl.FP32],
@@ -2475,6 +2495,7 @@ def _sparse_mxfp8_group(
     rope_sin: pl.Tensor[[SPARSE_TRIG_ROWS_DYN, 32], pl.FP32],
     padded_rows: pl.Scalar[pl.INDEX],
     whole_queries: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
 ):
     output = _sparse_mxfp8_cube(
         query, output, compressed_indices, plan, num_tokens, balanced, parts, compact, syncall_merge, whole_queries,
@@ -2495,7 +2516,7 @@ def _sparse_mxfp8_group(
         parts,
         False,
         compact,
-        scales, rope_cos, rope_sin, padded_rows, whole_queries,
+        scales, rope_cos, rope_sin, padded_rows, whole_queries, deepinfer_cache,
     )
     return output, partial, stats, flags, plan, scales
 
@@ -2646,6 +2667,7 @@ def _attend_sparse_mxfp8(
     padded_rows: pl.Scalar[pl.INDEX],
     num_tokens: pl.Scalar[pl.INT32],
     compressed_keys: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
 ):
     """Fuse inverse RoPE and row-major MXFP8 quantization into sparse attention."""
     q = query[:num_tokens, :]
@@ -2653,9 +2675,11 @@ def _attend_sparse_mxfp8(
     flat_output = pl.reshape(output, [pl.tensor.dim(output, 0) * LOCAL_H, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
     wi = window_indices[:num_tokens, :]
-    flat_window = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
+    window_rows = pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1)
     ci = compressed_indices[:num_tokens, :]
-    flat_compressed = pl.reshape(compressed, [pl.tensor.dim(compressed, 0) * pl.tensor.dim(compressed, 1), COMPRESSED_CACHE_BYTES])
+    compressed_rows = pl.tensor.dim(compressed, 0) * pl.tensor.dim(compressed, 1)
+    flat_window = pl.reshape(window, [window_rows, pl.tensor.dim(window, 3)])
+    flat_compressed = pl.reshape(compressed, [compressed_rows, pl.tensor.dim(compressed, 3)])
     if compressed_keys == 0:
         waves = pl.max(1, (num_tokens + SPARSE_VF_WORKER_TILE - 1) // SPARSE_VF_WORKER_TILE)
         workers = pl.max(1, (num_tokens + waves - 1) // waves)
@@ -2681,7 +2705,7 @@ def _attend_sparse_mxfp8(
         with pl.spmd(pl.system.available_cluster_count(), name_hint="sparse_mxfp8_full", sync_start=True, deps=[reset]) as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
                 flat_query, flat_window, flat_compressed, wi, ci, sink_row, flat_output, partial, stats, flags, plan,
-                num_tokens, balanced, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, True, False, scales, rope_cos, rope_sin, padded_rows, False,
+                num_tokens, balanced, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, True, False, scales, rope_cos, rope_sin, padded_rows, False, deepinfer_cache,
             )
     elif balanced != 0:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="sparse_mxfp8_reset") as reset:
@@ -2691,13 +2715,13 @@ def _attend_sparse_mxfp8(
         with pl.spmd(workers, name_hint="sparse_mxfp8", sync_start=True, deps=[reset]) as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
                 flat_query, flat_window, flat_compressed, wi, ci, sink_row, flat_output, partial, stats, flags, plan,
-                num_tokens, balanced, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, False, False, scales, rope_cos, rope_sin, padded_rows, False,
+                num_tokens, balanced, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, False, False, scales, rope_cos, rope_sin, padded_rows, False, deepinfer_cache,
             )
     else:
         with pl.spmd(workers, name_hint="sparse_mxfp8") as attended:
             flat_output, partial, stats, flags, plan, scales = _sparse_mxfp8_group(
                 flat_query, flat_window, flat_compressed, wi, ci, sink_row, flat_output, partial, stats, flags, plan,
-                num_tokens, balanced, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, False, False, scales, rope_cos, rope_sin, padded_rows, True,
+                num_tokens, balanced, (WINDOW_KEYS + compressed_keys) // SPARSE_PART_TILE, False, False, scales, rope_cos, rope_sin, padded_rows, True, deepinfer_cache,
             )
     return attended
 
@@ -2720,9 +2744,33 @@ def attend_window_mxfp8(
     unused_cache = pl.create_tensor([1, 1, 1, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8)
     attended = _attend_sparse_mxfp8(
         query, window_indices, window, unused_indices, unused_cache, sink, output,
-        scales, rope_cos, rope_sin, padded_rows, num_tokens, 0,
+        scales, rope_cos, rope_sin, padded_rows, num_tokens, 0, False,
     )
     return attended
+
+
+@pl.jit.inline(auto_scope=False)
+def gather_sparse_attention_mxfp8_layout(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed: pl.Tensor,
+    sink: pl.Tensor,
+    output: pl.Tensor,
+    scales: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    padded_rows: pl.Scalar[pl.INDEX],
+    num_tokens: pl.Scalar[pl.INT32],
+    compressed_keys: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
+):
+    return _attend_sparse_mxfp8(
+        query, window_indices, window, compressed_indices, compressed, sink,
+        output, scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys, deepinfer_cache,
+    )
+
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2748,7 +2796,7 @@ def gather_sparse_attention_mxfp8(
         )
     else:
         attended = _attend_sparse_mxfp8(query, window_indices, window, compressed_indices, compressed, sink,
-                                         output, scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys)
+                                         output, scales, rope_cos, rope_sin, padded_rows, num_tokens, compressed_keys, False)
     return attended
 
 

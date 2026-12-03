@@ -65,18 +65,41 @@ def publish_index_rows(
     cosine: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     sine: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     slots: pl.Tensor[[T_DYN], pl.INT64],
-    cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
-    scales: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, _SCALE_COUNT], pl.FP8E8M0],
+    cache: pl.Tensor,
+    scales: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    packed_pages: pl.constexpr = False,
+):
+    return publish_index_pages(source, weight, cosine, sine, slots, cache, scales, num_tokens, packed_pages, 4, 128)
+
+
+@pl.jit.inline(auto_scope=False)
+def publish_index_pages(
+    source: pl.Tensor[[T_DYN, INDEX_DIM], pl.BF16],
+    weight: pl.Tensor[[INDEX_DIM], pl.BF16],
+    cosine: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    sine: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    slots: pl.Tensor[[T_DYN], pl.INT64],
+    cache: pl.Tensor,
+    scales: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    packed_pages: pl.constexpr = False,
+    workers_per_group: pl.constexpr = 4,
+    owner_rows: pl.constexpr = 128,
 ):
     """Publish normalized and rotated MXFP4 index keys with one writer per page."""
     slot_capacity = pl.tensor.dim(slots, 0)
     slots_matrix = pl.reshape(slots, [1, slot_capacity])
     row_groups = (num_tokens + 95) // 96
-    workers = pl.max(1, pl.min(pl.min(num_tokens, row_groups * 4), pl.system.available_cluster_count()))
-    cache_rows = pl.tensor.dim(cache, 0) * pl.tensor.dim(cache, 1)
-    cache_flat = pl.reshape(cache, [cache_rows, INDEX_DIM // 2])
-    scale_flat = pl.reshape(scales, [cache_rows, _SCALE_COUNT])
+    workers = pl.max(1, pl.min(pl.min(num_tokens, row_groups * workers_per_group), pl.system.available_cluster_count()))
+    pages = pl.tensor.dim(cache, 0)
+    page_rows = pl.tensor.dim(cache, 1)
+    if packed_pages:
+        # DeepInfer 在每一页先放所有行的 FP4，再放所有行的 UE8M0。
+        page_bytes = pl.reshape(cache, [pages, page_rows * (INDEX_DIM // 2 + _SCALE_COUNT)])
+    else:
+        cache_flat = pl.reshape(cache, [pages * page_rows, INDEX_DIM // 2])
+        scale_flat = pl.reshape(scales, [pages * page_rows, _SCALE_COUNT])
     with pl.spmd(workers, name_hint="idx_k_norm_rope_publish"):
         worker = pl.tile.get_block_idx()
         gamma_tile = pl.load(weight, [0], [INDEX_DIM], target_memory=pl.MemorySpace.Vec)
@@ -114,7 +137,7 @@ def publish_index_rows(
                 slot_i64 = pl.tile.read(slots_buffer, [0, slot_lane])
                 if slot_i64 >= 0:
                     slot = pl.cast(slot_i64, pl.INDEX)
-                    if (slot // 128) % workers == worker:
+                    if (slot // owner_rows) % workers == worker:
                         targets[pending] = slot_i64
                         loaded_source = pl.tile.gather_row(
                             source_batch, source,
@@ -312,9 +335,15 @@ def publish_index_rows(
                     target = pl.cast(targets[write_row], pl.INDEX)
                     payload_row = pl.tile.slice(payload_batch, [1, INDEX_KEY_BYTE_TILE], [write_row, 0], valid_shape=[1, INDEX_DIM // 2])
                     scale_row = pl.tile.slice(scale_batch, [1, INDEX_KEY_BYTE_TILE], [write_row, 0], valid_shape=[1, _SCALE_COUNT])
-                    encoded = pl.reinterpret_view(scale_row, pl.FP8E8M0)
-                    pl.store(payload_row, [target, 0], cache_flat)
-                    pl.store(encoded, [target, 0], scale_flat)
+                    if packed_pages:
+                        page = target // page_rows
+                        page_slot = target % page_rows
+                        pl.store(payload_row, [page, page_slot * (INDEX_DIM // 2)], page_bytes)
+                        pl.store(scale_row, [page, page_rows * (INDEX_DIM // 2) + page_slot * _SCALE_COUNT], page_bytes)
+                    else:
+                        encoded = pl.reinterpret_view(scale_row, pl.FP8E8M0)
+                        pl.store(payload_row, [target, 0], cache_flat)
+                        pl.store(encoded, [target, 0], scale_flat)
                     # Serialize repeated slots and adjacent four-byte scale writes.
                     pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 7)
                     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 7)
@@ -5125,14 +5154,15 @@ def decode_c2a_indexer(
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
-    index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, (INDEX_DIM // 2)], pl.UINT8],
-    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, (INDEX_DIM // INDEX_CACHE_GROUP)], pl.FP8E8M0],
+    index_cache: pl.Tensor,
+    index_cache_scale: pl.Tensor,
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     metadata: pl.Tensor,
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
+    packed_pages: pl.constexpr = False,
 ):
     """Publish C2A keys and select long histories through the shared MX scorer."""
     tokens = pl.tensor.dim(latent, 0)
@@ -5140,7 +5170,7 @@ def decode_c2a_indexer(
     project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=32)
     publish_index_rows(
         projected_key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
-        index_cache, index_cache_scale, num_tokens,
+        index_cache, index_cache_scale, num_tokens, packed_pages,
     )
     query, query_scale, raw_weights = c1a_index(
         x,

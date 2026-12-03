@@ -11,13 +11,29 @@
 import pypto.language as pl
 
 from decode_c2a_full import (
-    B_DYN, CACHE_ROWS_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, D, HC_DIM, HC_MULT, HEAD_DIM,
+    B_DYN, CMP_BLOCKS_DYN, D, HC_DIM, HC_MULT, HEAD_DIM,
     INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_DIM, INDEX_H, INDEX_TOPK, LOCAL_H,
     LOCAL_O_GROUPS, LOCAL_O_WIDTH, MIX_HC, MX_GROUP, ORI_BLOCKS_DYN, O_GROUP_IN, O_LORA, Q_LORA,
-    Q_START_DYN, ROPE_DIM, STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH, TABLE_DYN, T_DYN,
-    WINDOW_CACHE_BYTES, decode_c2a_full,
+    Q_START_DYN, ROPE_DIM, STATE_BLOCKS_DYN, STATE_CAPACITY, TABLE_DYN, T_DYN,
+    decode_c2a_full,
 )
-from hc import PRE_NORM_STORE_T_TILE, hc_post, hc_pre_moe, hc_sinkhorn
+from config import C2A_STORAGE_ROWS, COMPRESSED_CACHE_GROUP, WINDOW_CACHE_GROUP
+from c2a_full_attention.hc_tail import ffn_hc
+from hc import PRE_NORM_STORE_T_TILE, hc_post, hc_pre_moe, hc_project, hc_sinkhorn
+from c2a_full_attention.hc_front import collapsed_attention_input
+from compressor import c2a_current_hidden_project, c2a_compressor_publish_native
+from decode_indexer import _select_qli_attention, prepare_score_metadata, project_index_key, publish_index_pages
+from lightning_indexer import idx_q_pypto
+from qkv_proj_rope import prepare_qb_input, q_norm_quant, qb_proj, kv_proj, window_publish_layout
+from sparse_attention import gather_sparse_attention_mxfp8_layout
+from decode_c2a_full import _project_c2a_output
+from c2a_full_attention.wv_o import c2a_wv_o
+
+
+# DeepInfer 的主缓存逐行存放数据和 scale，索引缓存在每页内分成两段。
+WINDOW_BYTES = HEAD_DIM + HEAD_DIM // WINDOW_CACHE_GROUP
+COMPRESSED_BYTES = HEAD_DIM // 2 + HEAD_DIM // COMPRESSED_CACHE_GROUP
+INDEX_BYTES = INDEX_DIM // 2 + INDEX_DIM // INDEX_CACHE_GROUP
 
 
 @pl.jit
@@ -48,12 +64,11 @@ def c2a_full_attention_program(
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_BYTES], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, C2A_STORAGE_ROWS, 1, COMPRESSED_BYTES], pl.UINT8]],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
-    index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
+    index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, C2A_STORAGE_ROWS, 1, INDEX_BYTES], pl.UINT8]],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -62,7 +77,7 @@ def c2a_full_attention_program(
     compressor_wgate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    state_cache: pl.InOut[pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
+    state_cache: pl.InOut[pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, 2, HEAD_DIM], pl.FP32]],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
@@ -85,10 +100,7 @@ def c2a_full_attention_program(
     prev_sublayer.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(0, CMP_BLOCKS_DYN)
-    compressed_cache.bind_dynamic(1, CACHE_ROWS_DYN)
     index_cache.bind_dynamic(0, INDEX_BLOCKS_DYN)
-    index_cache.bind_dynamic(1, CACHE_ROWS_DYN)
-    index_cache_scale.bind_dynamic(1, CACHE_ROWS_DYN)
     index_block_table.bind_dynamic(0, B_DYN)
     index_block_table.bind_dynamic(1, TABLE_DYN)
     query_start_loc.bind_dynamic(0, Q_START_DYN)
@@ -96,37 +108,97 @@ def c2a_full_attention_program(
     capacity = pl.tensor.dim(prev_sublayer, 0)
     num_tokens = pl.cast(capacity, pl.INT32)
     x_hc = pl.create_tensor([capacity, HC_MULT, D], dtype=pl.FP32)
-    hc_post(prev_sublayer, prev_residual, prev_post_mix, prev_residual_mix, x_hc, deps=None, dep_count=0)
     attn_pre_mix = pl.create_tensor([capacity, HC_MULT], dtype=pl.FP32)
-    decode_c2a_full(
-        x_hc, pre_mix,
-        hc_attn_fn, hc_attn_scale, hc_attn_base,
-        attn_norm_weight,
-        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-        wkv, wkv_scale, kv_norm_weight,
-        attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin,
-        window_slots, window_indices,
-        window_cache,
-        compressed_cache,
-        token_to_req_indices, compressed_lens,
-        index_cache, index_cache_scale, index_block_table,
-        position_ids,
-        compressed_rope_cos, compressed_rope_sin,
-        compressor_wkv, compressor_wgate,
-        query_start_loc, state_block_table, state_cache,
-        compressor_norm_weight,
-        compressed_slots,
-        index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
-        topk_indices,
-        attention_hidden, attn_pre_mix,
-        num_tokens,
-    )
-    inv_rms, partials = hc_pre_moe(
-        attention_hidden, attn_pre_mix, ffn_norm_weight, ffn_input, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,
-    )
-    hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
+    if capacity == 96:
+        metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
+        padded = (capacity + 95) // 96 * 96
+        x_norm = pl.create_tensor([capacity, D], dtype=pl.BF16)
+        payload = pl.create_tensor([padded, D], dtype=pl.FP8E4M3FN)
+        planes = pl.create_tensor([padded // 16 * (D // 64), 32], dtype=pl.FP8E8M0)
+        collapsed_attention_input(prev_sublayer, prev_residual, prev_post_mix, prev_residual_mix,
+                                  pre_mix, attn_norm_weight, x_norm, payload, planes)
+        packed = pl.reshape(planes, [1, padded * (D // 32)])
+        qr = pl.create_tensor([capacity, Q_LORA], dtype=pl.BF16)
+        qa, qb, qb_scale = prepare_qb_input(payload, packed, wq_a, wq_a_scale, num_tokens, 96, 64, 128, 32, 96)
+        q_norm_quant(qa, q_norm_weight, qr, qb, qb_scale, num_tokens)
+        index_q = pl.create_tensor([capacity, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+        index_sf = pl.create_tensor([capacity, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], dtype=pl.FP8E8M0)
+        idx_q_pypto(qb, index_wq_b, qb_scale, index_wq_b_scale, rope_cos, rope_sin, index_q, index_sf,
+                    num_tokens, pl.system.task_invalid(), INDEX_H // 2, qb, False)
+        kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
+        gate = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
+        weights = pl.create_tensor([capacity, INDEX_H], dtype=pl.BF16)
+        c2a_current_hidden_project(x_norm, compressor_wkv, compressor_wgate, index_weights_proj,
+                                   kv, gate, weights, num_tokens)
+        latent = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+        c2a_compressor_publish_native(kv, gate, query_start_loc, position_ids, token_to_req_indices,
+                                      state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
+                                      compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache)
+        key = pl.create_tensor([capacity, INDEX_DIM], dtype=pl.BF16)
+        project_index_key(latent, index_wk, key, num_tokens, max_workers=32)
+        publish_index_pages(key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
+                           index_cache, index_cache, num_tokens, True, workers_per_group=16, owner_rows=C2A_STORAGE_ROWS)
+        _select_qli_attention(index_q, index_sf, weights, index_cache, index_cache, index_block_table,
+                              token_to_req_indices, compressed_lens, metadata, topk_indices, num_tokens, False)
+        # 稀疏 attention 才消费主 Q 和滑窗 KV，排在索引任务之后提交。
+        query = pl.create_tensor([capacity, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        kv_projection = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+        qb_proj(qb, wq_b, qb_scale, wq_b_scale, query, rope_cos, rope_sin, num_tokens,
+                LOCAL_H * HEAD_DIM, 0, 96, 256, 128, 24)
+        kv_proj(payload, packed, wkv, wkv_scale, kv_projection, num_tokens, 96, 64, 256, 32, True)
+        window_publish_layout(kv_projection, kv_norm_weight, rope_cos, rope_sin, window_slots, window_cache,
+                              num_tokens, deepinfer_cache=True)
+        hc_post(prev_sublayer, prev_residual, prev_post_mix, prev_residual_mix, x_hc, deps=None, dep_count=0)
+        inv_attn, partial_attn = hc_project(x_hc, hc_attn_fn, rms_worker_limit=64)
+        attn_post = pl.create_tensor([capacity, HC_MULT], dtype=pl.FP32)
+        attn_residual = pl.create_tensor([capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
+        hc_sinkhorn(inv_attn, partial_attn, hc_attn_scale, hc_attn_base, attn_pre_mix, attn_post, attn_residual)
+        attn_payload = pl.create_tensor([capacity, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
+        attn_scales = pl.create_tensor([capacity, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
+        gather_sparse_attention_mxfp8_layout(query, window_indices, window_cache, topk_indices, compressed_cache,
+                                              attn_sink, attn_payload, attn_scales, rope_cos, rope_sin, capacity,
+                                              num_tokens, compressed_keys=INDEX_TOPK, deepinfer_cache=True)
+        if pl.system.available_cluster_count() == 32:
+            c2a_wv_o(attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                     x_hc, attn_post, attn_residual, attention_hidden, num_tokens)
+        else:
+            _project_c2a_output(attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, x_hc, attn_post,
+                                attn_residual, attention_hidden, capacity, num_tokens, capacity, 96)
+    else:
+        hc_post(prev_sublayer, prev_residual, prev_post_mix, prev_residual_mix, x_hc, deps=None, dep_count=0)
+        decode_c2a_full(
+            x_hc, pre_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base,
+            attn_norm_weight,
+            wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+            wkv, wkv_scale, kv_norm_weight,
+            attn_sink,
+            wo_a, wo_a_scale, wo_b, wo_b_scale,
+            rope_cos, rope_sin,
+            window_slots, window_indices,
+            window_cache,
+            compressed_cache,
+            token_to_req_indices, compressed_lens,
+            index_cache, index_cache, index_block_table,
+            position_ids,
+            compressed_rope_cos, compressed_rope_sin,
+            compressor_wkv, compressor_wgate,
+            query_start_loc, state_block_table, state_cache,
+            compressor_norm_weight,
+            compressed_slots,
+            index_wk, index_norm_weight, index_wq_b, index_wq_b_scale, index_weights_proj,
+            topk_indices,
+            attention_hidden, attn_pre_mix,
+            num_tokens, deepinfer_cache=True,
+        )
+    if capacity == 96:
+        ffn_hc(attention_hidden, attn_pre_mix, ffn_norm_weight, hc_ffn_fn, ffn_input, x_mixed,
+               hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
+    else:
+        inv_rms, partials = hc_pre_moe(
+            attention_hidden, attn_pre_mix, ffn_norm_weight, ffn_input, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,
+        )
+        hc_sinkhorn(inv_rms, partials, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
     return attention_hidden, ffn_input, x_mixed, next_pre_mix, post_mix, residual_mix
 
 

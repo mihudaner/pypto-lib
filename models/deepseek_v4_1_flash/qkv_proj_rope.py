@@ -1061,6 +1061,7 @@ def _flush_window(
     targets: pl.Tile[[WINDOW_ROW_TILE], pl.INT64, pl.Mem.Vec],
     rows: pl.Scalar[pl.INDEX],
     cache: pl.Tensor,
+    deepinfer_cache: pl.constexpr,
 ):
     raw = pl.reshape(inputs, [WINDOW_ROW_TILE * WINDOW_HEAD_DIM])
     cos = pl.reshape(cosine, [WINDOW_ROW_TILE * 32])
@@ -1094,6 +1095,20 @@ def _flush_window(
         payload, factors = _window_postprocess(raw, weight, cos, sin, rows)
     payload_rows = pl.reshape(payload, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM])
     factor_bytes = pl.reinterpret_view(factors, pl.UINT8)
+    if deepinfer_cache:
+        # 原量化已产生二的幂。每两个 BF16 字节取指数，保持每行的有效尾部为 16 字节。
+        bf_bits = pl.tile.reinterpret_view(factors, pl.UINT16)
+        exponent_bytes = pl.tile.create([WINDOW_ROW_TILE * 32], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            valid_codes = pl.reg.full_mask(lanes=16)
+            for encoded_row in pl.hardware_loop(rows):
+                words = pl.reg.load(bf_bits, encoded_row * 16, lanes=16)
+                exponents = pl.reg.shift_rights(words, 7, valid_codes)
+                wide_codes = pl.reg.convert(exponents, dtype=pl.UINT32)
+                signed = pl.reg.interpret_cast(wide_codes, dtype=pl.INT32)
+                narrow = pl.reg.interpret_cast(pl.reg.convert(signed, dtype=pl.INT8, saturate=False), dtype=pl.UINT8)
+                _written = pl.reg.store(exponent_bytes, encoded_row * 32, narrow, valid_codes)
+        factor_bytes = exponent_bytes
     factor_rows = pl.reshape(factor_bytes, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16])
     for (row,) in pl.while_(init_values=(pl.cast(0, pl.INDEX),)):
         pl.cond(row < rows)
@@ -1107,7 +1122,10 @@ def _flush_window(
             else:
                 scanning = False
         value = pl.tile.slice(payload_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM], [row, 0], valid_shape=[count, WINDOW_HEAD_DIM])
-        factor = pl.tile.slice(factor_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16], [row, 0], valid_shape=[count, WINDOW_HEAD_DIM // 16])
+        if deepinfer_cache:
+            factor = pl.tile.slice(factor_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16], [row, 0], valid_shape=[count, 16])
+        else:
+            factor = pl.tile.slice(factor_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16], [row, 0], valid_shape=[count, WINDOW_HEAD_DIM // 16])
         _payload = pl.store(value, [slot, 0], cache)
         _scales = pl.store(factor, [slot, WINDOW_HEAD_DIM], cache)
         next_row = row + count
@@ -1134,6 +1152,7 @@ def norm_rope_publish(
     slots: pl.Tensor,
     cache: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
+    deepinfer_cache: pl.constexpr,
 ) -> pl.Tensor:
     """Normalize, rotate, quantize, and publish rows owned by this worker."""
     worker = pl.cast(pl.tile.get_block_idx(), pl.UINT64)
@@ -1173,12 +1192,32 @@ def norm_rope_publish(
                 lane = lane + run
                 pending = pending + run
                 if pending == WINDOW_ROW_TILE:
-                    cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache)
+                    cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache, deepinfer_cache)
                     pending = 0
             else:
                 lane = lane + 1
     if pending > 0:
-        cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache)
+        cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache, deepinfer_cache)
+    return cache
+
+
+@pl.jit.inline(auto_scope=False)
+def window_publish_layout(
+    kv_projection: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    slots: pl.Tensor,
+    cache: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    deepinfer_cache: pl.constexpr,
+):
+    """Fuse RMSNorm, RoPE, group-32 FP8 quantization, and window cache publication."""
+    workers = pl.max(1, pl.min(num_tokens, WINDOW_PUBLISH_WORKER_TILE))
+    cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
+    flat_cache = pl.reshape(cache, [cache_rows, pl.tensor.dim(cache, 3)])
+    with pl.spmd(workers, name_hint="norm_rope_pub_win"):
+        _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens, deepinfer_cache)
     return cache
 
 
@@ -1192,13 +1231,11 @@ def window_publish(
     cache: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Fuse RMSNorm, RoPE, group-32 FP8 quantization, and window cache publication."""
-    workers = pl.max(1, pl.min(num_tokens, WINDOW_PUBLISH_WORKER_TILE))
-    cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
-    flat_cache = pl.reshape(cache, [cache_rows, 544])
-    with pl.spmd(workers, name_hint="norm_rope_pub_win"):
-        _published = norm_rope_publish(kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, flat_cache, num_tokens)
-    return cache
+    return window_publish_layout(
+        kv_projection, kv_norm_weight, rope_cos, rope_sin, slots, cache,
+        num_tokens,
+        False,
+    )
 
 
 @pl.jit.inline(auto_scope=False)

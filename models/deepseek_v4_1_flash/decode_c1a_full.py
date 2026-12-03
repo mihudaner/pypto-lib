@@ -148,7 +148,7 @@ def decode_c1a_full(
     project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=8)
     publish_index_rows(
         projected_key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
-        index_cache, index_cache_scale, num_tokens,
+        index_cache, index_cache_scale, num_tokens, packed_pages=False,
     )
     # Index query projection and selection.
     index_query, index_query_scale, index_weights = c1a_index(

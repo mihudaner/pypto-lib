@@ -1661,6 +1661,11 @@ def o_proj_b_hc_post(
             payload, weight, activation_scale, weight_scale, residual, post_mix, residual_mix, output,
             rows, workers, m_tile, n_tile, k_tile, 40,
         )
+    elif m_tile == 96:
+        output, ready = _o_b_hc_decode(
+            payload, weight, activation_scale, weight_scale, residual, post_mix, residual_mix, output,
+            rows, workers, m_tile, n_tile, k_tile, 48,
+        )
     elif m_tile == 128:
         if rows % m_tile == 0:
             output, ready = _o_b_hc_prefill(
@@ -1710,6 +1715,19 @@ def o_proj_a_mxfp8(
     ob_padded_rows = _o_proj_b_padded_rows(rows, padded_rows, ob_m_tile)
     payload = pl.create_tensor([ob_padded_rows, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     activation_scale = pl.create_tensor([1, ob_padded_rows * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
+    if oa_m_tile == 96:
+        if padded_rows == oa_m_tile:
+            _oa_stream_task(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale, tokens, padded_rows,
+                oa_m_tile, oa_n_tile, oa_k_tile, max_workers, row_major_input=True,
+            )
+        else:
+            payload, activation_scale = _o_proj_a_mixed(
+                payload_all, wo_a, scales_all, wo_a_scale, payload, activation_scale,
+                LOCAL_O_WIDTH, tokens, padded_rows, oa_m_tile, oa_n_tile, oa_k_tile, max_workers,
+                row_major_input=True,
+            )
+        return payload, activation_scale
     if oa_m_tile == PREFILL_O_M_TILE:
         tail_rows = padded_rows % 256
         if tail_rows == 0:

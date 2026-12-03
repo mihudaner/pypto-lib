@@ -14,7 +14,7 @@ import pypto.language as pl
 import torch
 
 from config import (
-    FLASH as M, STATE_CAPACITY, B_DYN, Q_START_DYN, STATE_BLOCKS_DYN, T_DYN, CMP_BLOCKS_DYN,
+    FLASH as M, STATE_CAPACITY, B_DYN, Q_START_DYN, T_DYN, CMP_BLOCKS_DYN,
     COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS,
 )
 from quant import unpack_bf16_nz
@@ -395,6 +395,47 @@ def _c2a_compressor_project_tile(
     return output
 
 
+
+@pl.jit.inline
+def _current_hidden_tile(source: pl.Tensor, weight: pl.Tensor, output: pl.Tensor,
+                         row: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
+                         rows: pl.Scalar[pl.INDEX], n: pl.constexpr):
+    """在同一个 AIC 任务内按列选取一项投影，量化前保留 FP32 累加。"""
+    a = pl.load(source, [row, 0], [96, 512], valid_shape=[rows, 512], target_memory=pl.Mem.Mat)
+    b = pl.load(weight, [0, col], [512, n], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    acc = pl.matmul(pl.set_validshape(a, 96, 512), b)
+    for k in pl.pipeline(512, D, 512, stage=2):
+        a = pl.load(source, [row, k], [96, 512], valid_shape=[rows, 512], target_memory=pl.Mem.Mat)
+        b = pl.load(weight, [k, col], [512, n], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        acc = pl.matmul_acc(acc, pl.set_validshape(a, 96, 512), b)
+    output = pl.store(pl.set_validshape(acc, rows, n), [row, col], output)
+    return output
+
+
+@pl.jit.inline
+def c2a_current_hidden_project(x: pl.Tensor, wkv: pl.Tensor, wgate: pl.Tensor,
+                               widx: pl.Tensor, kv: pl.Tensor, gate: pl.Tensor,
+                               heads: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+    # 三个分支读取同一个输入。每个列片拥有独立的输出地址。
+    tiles_per_row = HEAD_DIM // 64 * 2 + 1
+    blocks = (num_tokens + 95) // 96 * tiles_per_row
+    workers = pl.max(pl.min(blocks, pl.system.available_cluster_count()), 1)
+    with pl.spmd(workers, name_hint="c2a_current_hidden_proj"):
+        worker = pl.tile.get_block_idx()
+        for tile in pl.range(worker, blocks, workers):
+            row = tile // tiles_per_row * 96
+            panel = tile % tiles_per_row
+            rows = pl.min(96, num_tokens - row)
+            for index in pl.unroll(HEAD_DIM // 64):
+                if panel == index:
+                    kv = _current_hidden_tile(x, wkv, kv, row, index * 64, rows, 64)
+                elif panel == index + HEAD_DIM // 64:
+                    gate = _current_hidden_tile(x, wgate, gate, row, index * 64, rows, 64)
+            if panel == 2 * HEAD_DIM // 64:
+                heads = _current_hidden_tile(x, widx, heads, row, 0, rows, 32)
+    return kv, gate, heads
+
+
 @pl.jit.inline
 def c2a_compressor_project(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -525,6 +566,7 @@ def _rotate_quantize(
     raw: pl.Tile[[512], pl.BF16, pl.Mem.Vec],
     cosine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
     sine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
+    deepinfer_cache: pl.constexpr,
 ):
     packed = pl.create_tile([256], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
     factors = pl.create_tile([64], dtype=pl.BF16, target_memory=pl.Mem.Vec)
@@ -562,29 +604,47 @@ def _rotate_quantize(
             maximum = pl.reg.convert(bf_maximum, dtype=pl.FP32)
             raw_scale = pl.reg.muls(maximum, 1.0 / 6.0, full)
             scale = pl.reg.maximums(raw_scale, 0.001953125, full)
-            bf_scale = pl.reg.convert(scale, dtype=pl.BF16, rounding="R", saturate=False)
-            rounded_scale = pl.reg.convert(bf_scale, dtype=pl.FP32)
+            if deepinfer_cache:
+                bounded = pl.reg.minimums(scale, 448.0, full)
+                sf8 = pl.reg.convert(bounded, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+                rounded_scale = pl.reg.convert(sf8, dtype=pl.FP32)
+            else:
+                bf_scale = pl.reg.convert(scale, dtype=pl.BF16, rounding="R", saturate=False)
+                rounded_scale = pl.reg.convert(bf_scale, dtype=pl.FP32)
             _scale_written = pl.reg.store(scale_storage, chunk * 64, rounded_scale)
-            normalized = pl.reg.div(values, rounded_scale, full)
+            if deepinfer_cache:
+                one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                normalized = pl.reg.mul(values, pl.reg.div(one, rounded_scale, full), full)
+            else:
+                normalized = pl.reg.div(values, rounded_scale, full)
             magnitude = pl.reg.abs(normalized, full)
             codes = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
             # Strict E2M1 midpoint comparisons (RoundEven=false).
             selected = pl.reg.compares(magnitude, 0.25, full, predicate="gt")
             code_one = pl.reg.broadcast(1, lanes=64, dtype=pl.INT32)
             codes = pl.reg.select(selected, code_one, codes)
-            selected = pl.reg.compares(magnitude, 0.75, full, predicate="gt")
+            if deepinfer_cache:
+                selected = pl.reg.compares(magnitude, 0.75, full, predicate="ge")
+            else:
+                selected = pl.reg.compares(magnitude, 0.75, full, predicate="gt")
             code_two = pl.reg.broadcast(2, lanes=64, dtype=pl.INT32)
             codes = pl.reg.select(selected, code_two, codes)
             selected = pl.reg.compares(magnitude, 1.25, full, predicate="gt")
             code_three = pl.reg.broadcast(3, lanes=64, dtype=pl.INT32)
             codes = pl.reg.select(selected, code_three, codes)
-            selected = pl.reg.compares(magnitude, 1.75, full, predicate="gt")
+            if deepinfer_cache:
+                selected = pl.reg.compares(magnitude, 1.75, full, predicate="ge")
+            else:
+                selected = pl.reg.compares(magnitude, 1.75, full, predicate="gt")
             code_four = pl.reg.broadcast(4, lanes=64, dtype=pl.INT32)
             codes = pl.reg.select(selected, code_four, codes)
             selected = pl.reg.compares(magnitude, 2.5, full, predicate="gt")
             code_five = pl.reg.broadcast(5, lanes=64, dtype=pl.INT32)
             codes = pl.reg.select(selected, code_five, codes)
-            selected = pl.reg.compares(magnitude, 3.5, full, predicate="gt")
+            if deepinfer_cache:
+                selected = pl.reg.compares(magnitude, 3.5, full, predicate="ge")
+            else:
+                selected = pl.reg.compares(magnitude, 3.5, full, predicate="gt")
             code_six = pl.reg.broadcast(6, lanes=64, dtype=pl.INT32)
             codes = pl.reg.select(selected, code_six, codes)
             selected = pl.reg.compares(magnitude, 5.0, full, predicate="gt")
@@ -626,15 +686,23 @@ def _c2a_compress(
     cache: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
     num_state_blocks: pl.Scalar[pl.INT32],
+    ring_size: pl.constexpr,
     phase_begin: pl.constexpr,
     phase_end: pl.constexpr,
     partition: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
 ):
     worker = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
     requests = pl.tensor.dim(state_block_table, 0)
     state_flat = state_cache
     cache_flat = cache
+    if deepinfer_cache:
+        kv_column = 512
+        gate_column = 0
+    else:
+        kv_column = 0
+        gate_column = 512
     weight_row = pl.load(norm_weight, [0], [512], target_memory=pl.Mem.Vec)
     gamma = pl.reshape(weight_row, [512])
     for phase in pl.range(phase_begin, phase_end):
@@ -666,7 +734,7 @@ def _c2a_compress(
             if owner == worker:
                 begin = start
                 if phase == 1:
-                    begin = pl.max(start, end - 4)
+                    begin = pl.max(start, end - ring_size)
                 for token in pl.range(begin, end):
                     position = pl.tensor.read(position_ids, [token])
                     req = pl.tensor.read(token_to_req_indices, [token])
@@ -688,11 +756,11 @@ def _c2a_compress(
                                 )
                                 ps = pl.reshape(previous_score_row, [512])
                             else:
-                                history = block * 4 + (position - 1) % 4
-                                history_kv_row = pl.load(state_flat, [history, 0], [1, 512], target_memory=pl.Mem.Vec)
+                                history = block * ring_size + (position - 1) % ring_size
+                                history_kv_row = pl.load(state_flat, [history, kv_column], [1, 512], target_memory=pl.Mem.Vec)
                                 pk = pl.reshape(history_kv_row, [512])
                                 history_score_row = pl.load(
-                                    state_flat, [history, 512], [1, 512],
+                                    state_flat, [history, gate_column], [1, 512],
                                     target_memory=pl.Mem.Vec,
                                 )
                                 ps = pl.reshape(history_score_row, [512])
@@ -727,42 +795,69 @@ def _c2a_compress(
                                 cosv = pl.reshape(cosine_row, [32])
                                 sine_row = pl.load(sine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
                                 sinv = pl.reshape(sine_row, [32])
-                                payload, factors = _rotate_quantize(rotated, cosv, sinv)
+                                payload, factors = _rotate_quantize(rotated, cosv, sinv, deepinfer_cache)
                                 payload_row = pl.reshape(payload, [1, 256])
                                 pl.store(payload_row, [target, 0], cache_flat)
                                 factor_tile = pl.reshape(factors, [1, 64])
                                 factor_row = pl.tile.slice(factor_tile, [1, 32], [0, 0])
-                                scale_bytes = pl.reinterpret_view(factor_row, pl.UINT8)
+                                if deepinfer_cache:
+                                    sf32 = pl.cast(factor_row, pl.FP32)
+                                    sf8 = pl.cast(sf32, pl.FP8E4M3FN, mode="rint")
+                                    scale_bytes = pl.reinterpret_view(pl.reinterpret_view(sf8, pl.INT8), pl.UINT8)
+                                else:
+                                    scale_bytes = pl.reinterpret_view(factor_row, pl.UINT8)
                                 pl.store(scale_bytes, [target, 256], cache_flat)
                         else:
                             zero = pl.tile.full([1, 512], dtype=pl.BF16, value=0.0)
                             pl.store(zero, [token, 0], latent)
                     elif valid:
-                        row = block * 4 + position % 4
+                        row = block * ring_size + position % ring_size
                         kv = pl.load(kv_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
                         score = pl.load(score_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
-                        pl.store(kv, [row, 0], state_flat)
-                        pl.store(score, [row, 512], state_flat)
+                        pl.store(kv, [row, kv_column], state_flat)
+                        pl.store(score, [row, gate_column], state_flat)
     return state_cache, latent, cache
 
 
+
 @pl.jit.inline(auto_scope=False)
-def c2a_compressor_publish(
+def c2a_compressor_publish_native(kv_proj: pl.Tensor, score_proj: pl.Tensor, query_start_loc: pl.Tensor,
+                                  position_ids: pl.Tensor, token_to_req_indices: pl.Tensor, state_block_table: pl.Tensor,
+                                  state_cache: pl.Tensor, norm_weight: pl.Tensor, latent: pl.Tensor,
+                                  num_tokens: pl.Scalar[pl.INT32], cosine: pl.Tensor, sine: pl.Tensor,
+                                  slots: pl.Tensor, cache: pl.Tensor):
+    """使用调用方的 8 槽状态与原请求边界，按物理页分派读写。"""
+    blocks = pl.tensor.dim(state_cache, 0)
+    state = pl.reshape(state_cache, [blocks * STATE_CAPACITY, STATE_WIDTH])
+    rows = pl.tensor.dim(cache, 0) * C2A_STORAGE_ROWS
+    packed = pl.reshape(cache, [rows, 288])
+    workers = pl.max(1, pl.min(pl.tensor.dim(state_block_table, 0), pl.system.available_cluster_count()))
+    num_blocks = pl.cast(blocks, pl.INT32)
+    with pl.spmd(workers, name_hint="c2a_pair_publish"):
+        _c2a_compress(kv_proj, score_proj, state, position_ids, norm_weight, latent, query_start_loc,
+                      token_to_req_indices, state_block_table, slots, cosine, sine, packed, num_tokens,
+                      num_blocks, ring_size=STATE_CAPACITY, phase_begin=0, phase_end=2,
+                      partition="request", deepinfer_cache=True)
+
+
+@pl.jit.inline(auto_scope=False)
+def c2a_compressor_publish_layout(
     kv_proj: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
     score_proj: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
-    state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
+    state_cache: pl.Tensor,
     norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     latent: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     cosine: pl.Tensor,
     sine: pl.Tensor,
     slots: pl.Tensor[[T_DYN], pl.INT64],
-    cache: pl.Tensor[[CMP_BLOCKS_DYN, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    cache: pl.Tensor,
     partition: pl.constexpr,
+    deepinfer_cache: pl.constexpr,
 ):
     """Pool spans by request or token partition and publish the latest state slots."""
     active_tokens = pl.cast(num_tokens, pl.INT32)
@@ -814,7 +909,7 @@ def c2a_compressor_publish(
     native_flat = pl.reshape(native_state, [native_rows, STATE_WIDTH])
     cache_blocks = pl.tensor.dim(cache, 0)
     cache_rows = cache_blocks * C2A_STORAGE_ROWS
-    cache_flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
+    cache_flat = pl.reshape(cache, [cache_rows, pl.tensor.dim(cache, 3)])
     completed = pl.system.task_invalid()
     if partition == "token":
         token_workers = pl.max(1, pl.min((active_tokens + 15) // 16, 64))
@@ -823,7 +918,7 @@ def c2a_compressor_publish(
                 kv_proj, score_proj, native_flat, position_ids, norm_weight, latent,
                 mapped_starts, mapped_requests, mapped_blocks,
                 slots, cosine, sine, cache_flat, active_tokens, native_count,
-                phase_begin=0, phase_end=1, partition="token",
+                ring_size=4, phase_begin=0, phase_end=1, partition="token", deepinfer_cache=deepinfer_cache,
             )
         state_workers = pl.max(1, pl.min(native_rows, 64))
         # Pooling reads historical slots before state commit overwrites them.
@@ -846,8 +941,12 @@ def c2a_compressor_publish(
                             if valid_request and valid_position:
                                 commit_kv = pl.load(kv_proj, [commit_token, 0], [1, HEAD_DIM])
                                 commit_score = pl.load(score_proj, [commit_token, 0], [1, HEAD_DIM])
-                                pl.store(commit_kv, [state_row, 0], pooled_state)
-                                pl.store(commit_score, [state_row, HEAD_DIM], pooled_state)
+                                if deepinfer_cache:
+                                    pl.store(commit_kv, [state_row, HEAD_DIM], pooled_state)
+                                    pl.store(commit_score, [state_row, 0], pooled_state)
+                                else:
+                                    pl.store(commit_kv, [state_row, 0], pooled_state)
+                                    pl.store(commit_score, [state_row, HEAD_DIM], pooled_state)
                                 found = pl.cast(1, pl.INT32)
         completed = branch_completed
     else:
@@ -856,10 +955,36 @@ def c2a_compressor_publish(
                 kv_proj, score_proj, native_flat, position_ids, norm_weight, latent,
                 mapped_starts, mapped_requests, mapped_blocks,
                 slots, cosine, sine, cache_flat, active_tokens, native_count,
-                phase_begin=0, phase_end=2, partition="request",
+                ring_size=4, phase_begin=0, phase_end=2, partition="request", deepinfer_cache=deepinfer_cache,
             )
         completed = branch_completed
     return completed
+
+
+@pl.jit.inline(auto_scope=False)
+def c2a_compressor_publish(
+    kv_proj: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
+    score_proj: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
+    query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
+    position_ids: pl.Tensor[[T_DYN], pl.INT32],
+    token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
+    state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
+    state_cache: pl.Tensor,
+    norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
+    latent: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
+    num_tokens: pl.Scalar[pl.INT32],
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    slots: pl.Tensor[[T_DYN], pl.INT64],
+    cache: pl.Tensor,
+    partition: pl.constexpr,
+):
+    return c2a_compressor_publish_layout(
+        kv_proj, score_proj, query_start_loc, position_ids, token_to_req_indices, state_block_table,
+        state_cache, norm_weight, latent, num_tokens, cosine, sine,
+        slots, cache, partition,
+        False,
+    )
 
 
 @pl.jit
