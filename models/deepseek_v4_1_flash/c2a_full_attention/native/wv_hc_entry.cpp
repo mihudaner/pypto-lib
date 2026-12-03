@@ -8,6 +8,7 @@
 #include "tensor.h"
 #include "intrinsic.h"
 #include "wv_device.hpp"
+#include "ffn_band.hpp"
 #include "hc_device.hpp"
 
 template <typename T>
@@ -31,6 +32,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     if ASCEND_IS_AIC {
         deep_gemm::set_intra_block(PIPE_FIX, 0, kODrainSlot);
         deep_gemm::set_intra_block(PIPE_FIX, 1, kODrainSlot);
+        project_ffn_band(wvo_arg<float>(args, 12), wvo_arg<float>(args, 13), block);
     } else {
         post_output_tile(wvo_arg<float>(args, 8), wvo_arg<float>(args, 9),
                          wvo_arg<float>(args, 10), wvo_arg<float>(args, 11), block, lane);

@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 namespace deep_gemm::experimental {
+
+// 17 行的 NZ 步长包含一个填充行，MTE3 将各个 K8 分块拼入 L1 的 48 行。
+inline constexpr uint32_t kFfnFractal = 8, kFfnNzPitch = 17;
+inline constexpr uint32_t kFfnNzStream = kFfnBandWidth * kFfnNzPitch;
+inline constexpr uint32_t kFfnNzUbBase = 152 * 1024;
+static_assert(kFfnNzUbBase + kFfnStreams * kFfnNzStream * sizeof(float) <= UBSizeBytes);
+
 __simd_vf__ inline void vf_post_output(__ubuf__ bfloat16_t* y, __ubuf__ float* streams,
-                                       __ubuf__ float* post, __ubuf__ float* mix) {
+                                       __ubuf__ float* post, __ubuf__ float* mix, __ubuf__ float* nz) {
     const auto all = asc_create_mask_b32(PAT_ALL);
     const auto tail = asc_create_mask_b32(PAT_VL32);
     for (uint16_t row = 0; row < 16; ++row) {
@@ -36,6 +43,8 @@ __simd_vf__ inline void vf_post_output(__ubuf__ bfloat16_t* y, __ubuf__ float* s
                 asc_mula(v, r2, wm[8+h], mask);
                 asc_mula(v, r3, wm[12+h], mask);
                 asc_storealign(source + h * 160, v, mask);
+                asc_storealign(nz + h * kFfnNzStream + chunk * 64 * kFfnNzPitch + row * kFfnFractal,
+                               v, kFfnNzPitch, 0, mask);
             }
         }
     }
@@ -62,15 +71,28 @@ __aicore__ inline void post_output_tile(__gm__ float* residual,
     load_residual(0);
     load_residual(1);
     deep_gemm::wait_intra_block(PIPE_V, lane, kODrainSlot);
+    auto* nz = reinterpret_cast<__ubuf__ float*>(kFfnNzUbBase);
     #pragma unroll
     for (uint32_t tile = 0; tile < 3; ++tile) {
         auto evt = static_cast<event_t>(tile % 2);
         auto* buf = reinterpret_cast<__ubuf__ float*>((32 + tile % 2 * 48) * 1024);
         auto* dst = output + (lane * rows + tile * tile_rows) * 4 * d + block * n;
         wait_flag(PIPE_MTE2, PIPE_V, evt);
-        vf_post_output(value + tile * tile_rows * n, buf, wp + tile * tile_rows * 4, wm + tile * tile_rows * 16);
+        if (tile != 0) {
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+        }
+        vf_post_output(value + tile * tile_rows * n, buf, wp + tile * tile_rows * 4, wm + tile * tile_rows * 16, nz);
         set_flag(PIPE_V, PIPE_MTE3, evt);
         wait_flag(PIPE_V, PIPE_MTE3, evt);
+        for (uint32_t stream = 0; stream < kFfnStreams; ++stream) {
+            auto* dst_l1 = kFfnBandL1[lane * kFfnStreams + stream].ptr() + tile * tile_rows * kFfnFractal;
+            asc_copy_ub2l1(dst_l1, nz + stream * kFfnNzStream, kFfnBandWidth / kFfnFractal, tile_rows,
+                           kFfnNzPitch - tile_rows, kFfnRowsPerLane - tile_rows);
+        }
+        if (tile == 2) {
+            set_intra_block(PIPE_MTE3, lane, kFfnL1ReadySlot);
+        }
         asc_copy_ub2gm_align(dst, buf, tile_rows * 4, n * 4, store_policy, uint64_t(d) * 4, n * 4);
         if (tile == 0) {
             set_flag(PIPE_MTE3, PIPE_MTE2, evt);

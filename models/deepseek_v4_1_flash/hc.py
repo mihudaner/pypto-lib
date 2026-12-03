@@ -60,18 +60,59 @@ POST_WORKER_TILE = 64
 
 
 @pl.jit.inline(auto_scope=False)
+def hc_load_bands(partials: pl.Tensor, start: pl.Scalar[pl.INDEX], padded_rows: pl.Scalar[pl.INDEX]):
+    """将 32 个 D160 局部点积分四组归并，复用 Sinkhorn 原有的四路求和。"""
+    all_planes = partials
+    slab = pl.load(all_planes, [0, start * 32], [32, 192], target_memory=pl.Mem.Vec)
+    slab_flat = pl.reshape(slab, [32 * 192])
+    temp0 = pl.create_tile([192], pl.FP32, target_memory=pl.Mem.Vec)
+    temp1 = pl.create_tile([192], pl.FP32, target_memory=pl.Mem.Vec)
+    temp2 = pl.create_tile([192], pl.FP32, target_memory=pl.Mem.Vec)
+    temp3 = pl.create_tile([192], pl.FP32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=64)
+        for unit in pl.hardware_loop(3):
+            offset = unit * 64
+            acc0 = pl.reg.load(slab_flat, offset=0 + offset, lanes=64)
+            acc1 = pl.reg.load(slab_flat, offset=1536 + offset, lanes=64)
+            acc2 = pl.reg.load(slab_flat, offset=3072 + offset, lanes=64)
+            acc3 = pl.reg.load(slab_flat, offset=4608 + offset, lanes=64)
+            for j_band in pl.hardware_loop(7):
+                part0 = pl.reg.load(slab_flat, offset=(1 + j_band) * 192 + offset, lanes=64)
+                acc0 = pl.reg.add(acc0, part0, mask)
+                part1 = pl.reg.load(slab_flat, offset=(9 + j_band) * 192 + offset, lanes=64)
+                acc1 = pl.reg.add(acc1, part1, mask)
+                part2 = pl.reg.load(slab_flat, offset=(17 + j_band) * 192 + offset, lanes=64)
+                acc2 = pl.reg.add(acc2, part2, mask)
+                part3 = pl.reg.load(slab_flat, offset=(25 + j_band) * 192 + offset, lanes=64)
+                acc3 = pl.reg.add(acc3, part3, mask)
+            saved0 = pl.reg.store(temp0, offset, acc0, mask)
+            saved1 = pl.reg.store(temp1, offset, acc1, mask)
+            saved2 = pl.reg.store(temp2, offset, acc2, mask)
+            saved3 = pl.reg.store(temp3, offset, acc3, mask)
+    p0 = temp0
+    p1 = temp1
+    p2 = temp2
+    p3 = temp3
+    return p0, p1, p2, p3
+
+
+@pl.jit.inline(auto_scope=False)
 def hc_sinkhorn_worker(inv: pl.Tensor, partials: pl.Tensor, scale_flat: pl.Tensor, bias_flat: pl.Tensor,
                        pre_mix: pl.Tensor, post_mix: pl.Tensor, comb_flat: pl.Tensor,
                        tokens: pl.Scalar[pl.INDEX], padded_rows: pl.Scalar[pl.INDEX],
-                       worker: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX]):
+                       worker: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX], banded: pl.constexpr):
     blocks = (tokens + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
     for block in pl.range(worker, blocks, workers):
         start = block * SINKHORN_T_TILE
         rows = pl.min(SINKHORN_T_TILE, tokens - start)
-        p0 = pl.load(partials, [start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
-        p1 = pl.load(partials, [padded_rows + start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
-        p2 = pl.load(partials, [2 * padded_rows + start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
-        p3 = pl.load(partials, [3 * padded_rows + start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
+        if banded:
+            p0, p1, p2, p3 = hc_load_bands(partials, start, padded_rows)
+        else:
+            p0 = pl.load(partials, [start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
+            p1 = pl.load(partials, [padded_rows + start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
+            p2 = pl.load(partials, [2 * padded_rows + start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
+            p3 = pl.load(partials, [3 * padded_rows + start, 0], [6, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
         inverse = pl.load(inv, [0, start], [1, 32], valid_shape=[1, rows], target_memory=pl.MemorySpace.Vec)
         bias = pl.load(bias_flat, [0, 0], [1, 32], valid_shape=[1, MIX_HC], target_memory=pl.MemorySpace.Vec)
         scales = pl.load(scale_flat, [0, 0], [1, 8], valid_shape=[1, 3], target_memory=pl.MemorySpace.Vec)
@@ -321,7 +362,7 @@ def hc_sinkhorn(
     with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
         worker = pl.tile.get_block_idx()
         pre_mix, post_mix, comb_flat = hc_sinkhorn_worker(inverse_flat, partials, scale_flat, bias_flat,
-            pre_mix, post_mix, comb_flat, tokens, padded_rows, worker, workers)
+            pre_mix, post_mix, comb_flat, tokens, padded_rows, worker, workers, False)
     return ready
 
 

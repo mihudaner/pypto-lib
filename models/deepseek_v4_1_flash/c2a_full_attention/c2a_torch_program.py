@@ -18,7 +18,7 @@ from decode_c2a_full import (
     decode_c2a_full,
 )
 from config import C2A_STORAGE_ROWS, COMPRESSED_CACHE_GROUP, WINDOW_CACHE_GROUP
-from c2a_full_attention.hc_tail import ffn_hc
+from c2a_full_attention.hc_tail import ffn_hc, ffn_hc_banded
 from hc import PRE_NORM_STORE_T_TILE, hc_post, hc_pre_moe, hc_project, hc_sinkhorn
 from c2a_full_attention.flash_attention import fused_sparse_attention
 from c2a_full_attention.hc_front import collapsed_attention_input
@@ -44,7 +44,7 @@ def _unused_native_tail(query: pl.Tensor, window_indices: pl.Tensor, window_cach
     compressed_cache: pl.Tensor, attn_sink: pl.Tensor, rope_cos: pl.Tensor, rope_sin: pl.Tensor,
     wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
     x_hc: pl.Tensor, attn_post: pl.Tensor, attn_residual: pl.Tensor, attention_hidden: pl.Tensor,
-    capacity: pl.Scalar[pl.INDEX], num_tokens: pl.Scalar[pl.INT32],
+    capacity: pl.Scalar[pl.INDEX], num_tokens: pl.Scalar[pl.INT32], function: pl.Tensor, partials: pl.Tensor,
 ):
     return attention_hidden
 
@@ -168,9 +168,12 @@ def _make_program(finish_attention, prepacked_wvo):
             attn_residual = pl.create_tensor([capacity, HC_MULT, HC_MULT], dtype=pl.FP32)
             hc_sinkhorn(inv_attn, partial_attn, hc_attn_scale, hc_attn_base, attn_pre_mix, attn_post, attn_residual)
             if prepacked_wvo:
+                ffn_partials = pl.create_tensor([32 * capacity, 32], dtype=pl.FP32)
                 finish_attention(query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink,
                                  rope_cos, rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                                 x_hc, attn_post, attn_residual, attention_hidden, capacity, num_tokens)
+                                 x_hc, attn_post, attn_residual, attention_hidden, capacity, num_tokens, hc_ffn_fn, ffn_partials)
+                ffn_hc_banded(attention_hidden, attn_pre_mix, ffn_norm_weight, ffn_partials, ffn_input, x_mixed,
+                       hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
             else:
                 attn_payload = pl.create_tensor([capacity, LOCAL_H * HEAD_DIM], dtype=pl.FP8E4M3FN)
                 attn_scales = pl.create_tensor([capacity, LOCAL_H * (HEAD_DIM // 32)], dtype=pl.FP8E8M0)
@@ -215,8 +218,9 @@ def _make_program(finish_attention, prepacked_wvo):
                 num_tokens, deepinfer_cache=True,
             )
         if capacity == 96:
-            ffn_hc(attention_hidden, attn_pre_mix, ffn_norm_weight, hc_ffn_fn, ffn_input, x_mixed,
-                   hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
+            if not prepacked_wvo:
+                ffn_hc(attention_hidden, attn_pre_mix, ffn_norm_weight, hc_ffn_fn, ffn_input, x_mixed,
+                       hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix)
         else:
             inv_rms, partials = hc_pre_moe(
                 attention_hidden, attn_pre_mix, ffn_norm_weight, ffn_input, x_mixed, num_tokens, hc_ffn_fn, PRE_NORM_STORE_T_TILE,

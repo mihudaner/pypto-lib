@@ -29,8 +29,8 @@ def _ffn_hc_cube(x_hc: pl.Tensor, function: pl.Tensor, mixes_partials: pl.Out[pl
     return mixes_partials
 
 
-@pl.jit.incore(level=pl.Level.AIV)
-def _ffn_hc_vector(
+@pl.jit.inline(auto_scope=False)
+def _ffn_hc_vector_work(
     x_hc: pl.Tensor,
     pre_input: pl.Tensor,
     norm_weight: pl.Tensor,
@@ -43,8 +43,8 @@ def _ffn_hc_vector(
     pre_mix: pl.Out[pl.Tensor],
     post_mix: pl.Out[pl.Tensor],
     residual_mix: pl.Out[pl.Tensor],
+    banded: pl.constexpr,
 ):
-    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     worker = pl.tile.get_block_idx() * 2 + pl.tile.get_subblock_idx()
     workers = pl.tile.get_block_num() * 2
     tokens = pl.tensor.dim(x_hc, 0)
@@ -125,8 +125,49 @@ def _ffn_hc_vector(
         pl.tensor.dim(inv_rms, 1),
         worker,
         workers,
+        banded,
     )
     return output, raw_output, inv_rms, pre_mix, post_mix, residual_mix
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _ffn_hc_vector(
+    x_hc: pl.Tensor,
+    pre_input: pl.Tensor,
+    norm_weight: pl.Tensor,
+    output: pl.Out[pl.Tensor],
+    raw_output: pl.Out[pl.Tensor],
+    inv_rms: pl.InOut[pl.Tensor],
+    partials: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    pre_mix: pl.Out[pl.Tensor],
+    post_mix: pl.Out[pl.Tensor],
+    residual_mix: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    return _ffn_hc_vector_work(x_hc, pre_input, norm_weight, output, raw_output, inv_rms,
+                               partials, scale, base, pre_mix, post_mix, residual_mix, False)
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _ffn_band_hc_vector(
+    x_hc: pl.Tensor,
+    pre_input: pl.Tensor,
+    norm_weight: pl.Tensor,
+    output: pl.Out[pl.Tensor],
+    raw_output: pl.Out[pl.Tensor],
+    inv_rms: pl.InOut[pl.Tensor],
+    partials: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    pre_mix: pl.Out[pl.Tensor],
+    post_mix: pl.Out[pl.Tensor],
+    residual_mix: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    return _ffn_hc_vector_work(x_hc, pre_input, norm_weight, output, raw_output, inv_rms,
+                               partials, scale, base, pre_mix, post_mix, residual_mix, True)
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -192,6 +233,87 @@ def ffn_hc(
             pf,
             norm_weight,
             function,
+            output,
+            raw_output,
+            inv_rms,
+            partials,
+            sf,
+            bf,
+            pre_mix,
+            post_mix,
+            cf,
+        )
+    return output, raw_output, pre_mix, post_mix, residual_mix
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _ffn_band_hc_cube():
+    pl.func_attr({"split_aiv": True})
+    pl.system.barrier(pipe=pl.PipeType.ALL)
+    pl.system.syncall(core_type=pl.KernelType.MIX)
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _ffn_band_hc_group(
+    x_hc: pl.Tensor,
+    pre_input: pl.Tensor,
+    norm_weight: pl.Tensor,
+    output: pl.Out[pl.Tensor],
+    raw_output: pl.Out[pl.Tensor],
+    inv_rms: pl.InOut[pl.Tensor],
+    partials: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    pre_mix: pl.Out[pl.Tensor],
+    post_mix: pl.Out[pl.Tensor],
+    residual_mix: pl.Out[pl.Tensor],
+):
+    _ffn_band_hc_cube()
+    output, raw_output, inv_rms, pre_mix, post_mix, residual_mix = _ffn_band_hc_vector(
+        x_hc,
+        pre_input,
+        norm_weight,
+        output,
+        raw_output,
+        inv_rms,
+        partials,
+        scale,
+        base,
+        pre_mix,
+        post_mix,
+        residual_mix,
+    )
+    return output, raw_output, inv_rms, partials, pre_mix, post_mix, residual_mix
+
+
+@pl.jit.inline(auto_scope=False)
+def ffn_hc_banded(
+    x_hc: pl.Tensor,
+    pre_input: pl.Tensor,
+    norm_weight: pl.Tensor,
+    band_partials: pl.Tensor,
+    output: pl.Tensor,
+    raw_output: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    pre_mix: pl.Tensor,
+    post_mix: pl.Tensor,
+    residual_mix: pl.Tensor,
+):
+    tokens = pl.tensor.dim(x_hc, 0)
+    padded_rows = (tokens + 15) // 16 * 16
+    inv_rms = pl.create_tensor([1, padded_rows], dtype=pl.FP32)
+    partials = pl.reshape(band_partials, [32, padded_rows * 32])
+    xf = pl.reshape(x_hc, [tokens, HC_DIM])
+    pf = pl.reshape(pre_input, [1, tokens * HC_MULT])
+    sf = pl.reshape(scale, [1, 3])
+    bf = pl.reshape(base, [1, MIX_HC])
+    cf = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="ffn_mhc"):
+        result, collapsed, rms, dots, pre_done, post_done, comb_done = _ffn_band_hc_group(
+            xf,
+            pf,
+            norm_weight,
             output,
             raw_output,
             inv_rms,
