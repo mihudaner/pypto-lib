@@ -44,6 +44,31 @@ python -m c2a_full_attention.run_c2a_full_attention \
     --artifact "$C2A_RUN/artifact" --fixture "$C2A_RUN/b16" --output "$C2A_RUN/b16-result.json"
 ```
 
+### 可选的 WV/O 权重预打包
+
+A5 单卡 32 个 AIC、64 个 AIV、96 个存储行时，可以在模型加载阶段重排 WV/O 权重，启用融合输出投影。第二个 decode 步仍可在同一容量内使用较少的有效行。其他容量（例如 B8 的 48 行）使用默认产物。
+
+构建可选产物时设置 `DEEPGEMM_ASCEND_ROOT`，指向 DeepGEMM-Ascend 源码根目录，设备头使用经验证的版本 `fd5d22d85e`。默认构建和已编译产物的执行都不需要此环境变量。
+
+```bash
+export DEEPGEMM_ASCEND_ROOT=/path/to/DeepGEMM-Ascend
+python -m c2a_full_attention.c2a_torch_program \
+    --wv-o-layout deepinfer_packed --output-dir "$C2A_RUN/artifact-packed"
+python -m c2a_full_attention.run_c2a_full_attention \
+    --artifact "$C2A_RUN/artifact-packed" --fixture "$C2A_RUN/b16" \
+    --output "$C2A_RUN/packed-result.json" --validate-only
+```
+
+在业务进程中，对原始 CPU 权重调用下列函数，再将返回的四个同名张量上传至 NPU，供每个 decode 步复用。转换只移动 FP8 权重和 E8M0 scale 的原始字节。切换 checkpoint 时重新准备这四个张量。其余 54 个参数沿用普通布局。
+
+```python
+from c2a_full_attention import prepare_wvo_weights
+
+# step1 是 load_case(fixture, 1) 返回的 CPU 输入。
+weights = prepare_wvo_weights(*(step1[k] for k in ("wo_a", "wo_a_scale", "wo_b", "wo_b_scale")))
+step1.update(weights)
+```
+
 下面是在 PyTorch 进程中调用的最小例子；同一组设备缓冲可跨步保留。该示例使用上述命令生成的数据。
 
 ```python

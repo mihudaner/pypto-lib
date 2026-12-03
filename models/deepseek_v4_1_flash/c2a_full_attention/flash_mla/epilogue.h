@@ -59,6 +59,23 @@ __simd_vf__ inline void pto_clear_zero_groups(__ubuf__ uint8_t *q, __ubuf__ uint
     }
 }
 
+#ifdef C2A_WVO_FLASH_SCALES
+// 四个 128 列 fragment 每头各产出一个四字节 E8M0 字，直接在 UB 整理为 [头, 16 字节]。
+__simd_vf__ inline void pack_head_scales(__ubuf__ uint32_t *src, __ubuf__ uint32_t *dst) {
+    uint32_t remaining = 32;
+    const auto live = asc_update_mask_b32(remaining);
+    vector_int32_t lanes;
+    asc_arange(lanes, int32_t(0));
+    vector_uint32_t positions;
+    asc_shiftleft_scalar(positions, reinterpret_cast<vector_uint32_t&>(lanes), uint16_t(2), live);
+#pragma unroll
+    for (uint32_t frag = 0; frag < 4; ++frag) {
+        vector_uint32_t codes;
+        asc_loadalign(codes, src + frag * 32);
+        asc_scatter(dst + frag, codes, positions, live);
+    }
+}
+#endif
 __simd_vf__ inline void interleave_half_scales(__ubuf__ uint32_t *src, __ubuf__ uint32_t *dst) {
     auto mask = asc_create_mask_b32(PAT_ALL);
     for (uint16_t half = 0; half < 2; ++half) {

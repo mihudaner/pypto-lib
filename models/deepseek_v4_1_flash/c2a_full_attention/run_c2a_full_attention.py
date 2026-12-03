@@ -17,7 +17,7 @@ from statistics import mean
 import torch
 import torch_npu  # noqa: F401
 
-from . import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention
+from . import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention, prepare_wvo_weights
 from .c2a_torch_fixture import DYNAMIC_INPUTS, cache_snapshot, load_case, validate
 
 
@@ -25,6 +25,13 @@ def copy_values(target, source, names):
     for name in names:
         # 通过字节视图保留 NZ、MX 和 FP4 的原始编码；拷贝在计时外完成。
         target[name].view(torch.uint8).copy_(source[name].view(torch.uint8))
+
+
+def upload_inputs(inputs, device, *, pack_wvo=False):
+    if pack_wvo and inputs["wo_a_scale"].dtype != torch.int16:
+        weights = prepare_wvo_weights(*(inputs[k] for k in ("wo_a", "wo_a_scale", "wo_b", "wo_b_scale")))
+        inputs = inputs | weights
+    return {name: value.view(torch.uint8).to(device).view(value.dtype) for name, value in inputs.items()}
 
 
 def run(artifact, fixture, output, device_id, *, validate_only=False):
@@ -65,9 +72,7 @@ def run(artifact, fixture, output, device_id, *, validate_only=False):
         stream.synchronize()
 
     with torch.npu.stream(stream), C2AFullAttention(artifact, device) as op:
-        values = {
-            name: first[name].view(torch.uint8).to(device).view(first[name].dtype) for name in ARGUMENTS
-        }
+        values = upload_inputs(first, device, pack_wvo=op.wv_o_layout == "deepinfer_packed")
         ordered = tuple(values[name] for name in ARGUMENTS)
         stream.synchronize()
         op(**values)

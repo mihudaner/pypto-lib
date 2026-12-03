@@ -25,7 +25,7 @@ def capture(artifact, fixture, directory, device_id):
     from torch_npu.profiler import ProfilerActivity, profile
     from . import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention
     from .c2a_torch_fixture import DYNAMIC_INPUTS, load_case, validate
-    from .run_c2a_full_attention import copy_values
+    from .run_c2a_full_attention import copy_values, upload_inputs
 
     device = torch.device(f"npu:{device_id}")
     torch.npu.set_device(device)
@@ -34,7 +34,7 @@ def capture(artifact, fixture, directory, device_id):
     directory.mkdir(exist_ok=True, parents=True)
     graph = None
     with torch.npu.stream(stream), C2AFullAttention(artifact, device) as op:
-        values = {n: first[n].view(torch.uint8).to(device).view(first[n].dtype) for n in ARGUMENTS}
+        values = upload_inputs(first, device, pack_wvo=op.wv_o_layout == "deepinfer_packed")
         ordered = tuple(values[n] for n in ARGUMENTS)
 
         def reset():
@@ -75,19 +75,26 @@ def capture(artifact, fixture, directory, device_id):
 def capture_incore(baseline, candidate, fixture, directory, device_id):
     import torch
     import torch_npu  # noqa: F401
-    from . import ARGUMENTS, CACHES, OUTPUTS, C2AFullAttention
+    from . import CACHES, OUTPUTS, C2AFullAttention
     from .c2a_torch_fixture import DYNAMIC_INPUTS, cache_snapshot, load_case, validate
-    from .run_c2a_full_attention import copy_values
+    from .run_c2a_full_attention import copy_values, upload_inputs
 
     device = torch.device(f"npu:{device_id}")
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
     first, second = (load_case(fixture, step) for step in (1, 2))
     with torch.inference_mode(), torch.npu.stream(stream):
-        values = {n: first[n].view(torch.uint8).to(device).view(first[n].dtype) for n in ARGUMENTS}
+        ordinary = upload_inputs(first, device)
+        packed = None
         for segment in SEGMENTS:
             artifact = baseline if segment.startswith("A") else candidate
             with C2AFullAttention(artifact, device) as op:
+                values = ordinary
+                if op.wv_o_layout == "deepinfer_packed" and first["wo_a_scale"].dtype != torch.int16:
+                    if packed is None:
+                        weights = {k: first[k] for k in ("wo_a", "wo_a_scale", "wo_b", "wo_b_scale")}
+                        packed = ordinary | upload_inputs(weights, device, pack_wvo=True)
+                    values = packed
                 for i in range(6):
                     copy_values(values, first, (*CACHES, *OUTPUTS, *DYNAMIC_INPUTS))
                     stream.synchronize()

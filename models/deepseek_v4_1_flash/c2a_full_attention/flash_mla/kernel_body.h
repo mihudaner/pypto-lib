@@ -1508,7 +1508,11 @@ __aicore__ __forceinline__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(c
                     }
 
                     pto_o_quant<Kernel<CONFIG>>(ub_buf);
+#ifdef C2A_WVO_FLASH_SCALES
+                    pack_head_scales(reinterpret_cast<__ubuf__ uint32_t*>(ub_buf.o_scale_factors),reinterpret_cast<__ubuf__ uint32_t*>(ub_buf.o_block_max));
+#else
                     interleave_half_scales(reinterpret_cast<__ubuf__ uint32_t*>(ub_buf.o_scale_factors),reinterpret_cast<__ubuf__ uint32_t*>(ub_buf.o_block_max));
+#endif
 
                     #pragma unroll
                     for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
@@ -1521,8 +1525,15 @@ __aicore__ __forceinline__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(c
                             get_buf(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + i, false);
                         }
 
+#ifdef C2A_WVO_FLASH_SCALES
+                        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(params.out_sf) +
+                            args.batch_or_s_q_idx * 1024 + this_subblock_start_head_idx * 16,
+                            reinterpret_cast<__ubuf__ uint8_t*>(ub_buf.o_block_max), 1, 512,
+                            asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 512, 512);
+#else
                         asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(params.out_sf)+args.batch_or_s_q_idx*1024+this_subblock_start_head_idx*8,
                             reinterpret_cast<__ubuf__ uint8_t*>(ub_buf.o_block_max),2,256,asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,512,256);
+#endif
                         asc_set_ub2gm_loop_size(NUM_OUTPUT_FRAGS, 1);
                         asc_set_ub2gm_loop1_stride(MMA_M_PER_V * OUTPUT_FRAG_D_VO * sizeof(float), OUTPUT_FRAG_D_VO);
                         asc_copy_ub2gm_align(

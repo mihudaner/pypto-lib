@@ -15,6 +15,8 @@ from threading import RLock
 
 import torch
 
+from .c2a_wvo_weights import prepare_wvo_weights as prepare_wvo_weights
+
 ARGUMENTS = tuple(
     """
     prev_sublayer prev_residual prev_post_mix prev_residual_mix pre_mix
@@ -82,6 +84,19 @@ class C2AFullAttention:
         root = Path(artifact_dir).resolve()
         metadata = json.loads((root / "c2a_abi.json").read_text())
         self.params = metadata["parameters"]
+        self.wv_o_layout = metadata.get("wv_o_layout", "pypto")
+        if self.wv_o_layout not in ("pypto", "deepinfer_packed"):
+            raise ValueError(f"未知的 WV/O 权重布局 {self.wv_o_layout}")
+        if self.wv_o_layout == "deepinfer_packed":
+            if metadata.get("required_clusters", 32) != 32:
+                raise ValueError("deepinfer_packed 产物须声明需要 32 个 AIC 簇")
+            properties = torch.npu.get_device_properties(self.device.index)
+            if (properties.cube_core_num, properties.vector_core_num) != (32, 64):
+                raise ValueError(
+                    f"deepinfer_packed 需要 32 个 AIC 和 64 个 AIV，当前设备有 "
+                    f"{properties.cube_core_num} 个 AIC、{properties.vector_core_num} 个 AIV"
+                )
+        self.fixed_dimensions = metadata.get("fixed_dimensions", {})
         if tuple(p["name"] for p in self.params) != ARGUMENTS:
             raise ValueError("编译产物与第 2 层 C2A full 算子签名不匹配")
         if {p["name"] for p in self.params if p["direction"] != "In"} != set(_WRITABLE):
@@ -96,7 +111,7 @@ class C2AFullAttention:
         with self._lock:
             if self._runtime is None:
                 raise RuntimeError("C2A 运行实例已关闭")
-            dims = {}
+            dims = self.fixed_dimensions.copy()
             spans = []
             for name, param, value in zip(ARGUMENTS, self.params, tensors, strict=True):
                 shape = param["shape"]

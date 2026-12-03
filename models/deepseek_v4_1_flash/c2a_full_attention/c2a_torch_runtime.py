@@ -53,6 +53,10 @@ class C2ARuntime:
         }
         self.directions = [access[chip.sig(i)] for i in range(chip.sig_count)]
         abi = json.loads((Path(artifact_dir) / "c2a_abi.json").read_text())
+        self.call_views = [
+            (i, getattr(torch, arg["call_dtype"]), arg["call_shape"])
+            for i, arg in enumerate(abi["parameters"]) if "call_dtype" in arg
+        ]
         self.storage_shapes = [item.get("storage_shape") for item in abi["parameters"]]
         if len(self.directions) != len(self.storage_shapes):
             raise ValueError("PyPTO 程序和参数表长度不符")
@@ -138,6 +142,11 @@ class C2ARuntime:
             anchor = self._capture_anchor(model, raw) if model else None
             if not model:
                 self._reap()
+            if self.call_views:
+                tensors = list(tensors)
+                for i, dtype, shape in self.call_views:
+                    # 仅描述同一片字节的设备调用视图，预打包权重跨步复用。
+                    tensors[i] = tensors[i].view(torch.uint8).view(dtype).view(shape)
             args, keys = TaskArgs(), []
             try:
                 for tensor, direction, physical in zip(
