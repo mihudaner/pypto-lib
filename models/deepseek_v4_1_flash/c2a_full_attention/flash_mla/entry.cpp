@@ -78,22 +78,25 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *argv) {
     aux.page_block_size_fast_div_mod.right_shift_amount = 6;
     aux.extra_page_block_size_fast_div_mod.multiplier = 0x80000000u;
     aux.extra_page_block_size_fast_div_mod.right_shift_amount = 5;
-    K::sparse_attn_fwd_kernel_devfunc(p, aux, get_block_idx(argv), get_sub_block_id(argv));
-    // 独立 kernel 结束时由硬件复位的空槽票据，在持久化调度器中必须对称消费。
+    const uint32_t block = get_block_idx(argv);
+    if (block / K::NUM_HEAD_SPLITS >= static_cast<uint32_t>(p.b)) return;
+    K::sparse_attn_fwd_kernel_devfunc(p, aux, block, get_sub_block_id(argv));
+    // 退出时在使用该缓冲的流水线上回收空槽。标量流水线提前领取可能越过
+    // 末行仍在执行的 FixPipe 搬运，在触发 softmax 重缩放时破坏分片结果。
     if ASC_IS_AIC {
-        AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_P_EMPTY);
-        AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_P_EMPTY + 16);
+        AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(K::CrossCoreFlags::UBUF_P_EMPTY);
+        AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(K::CrossCoreFlags::UBUF_P_EMPTY + 16);
         for (uint32_t i = 0; i < K::NUM_OUTPUT_FRAG_BUFS; i++) {
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_O_FRAG_EMPTY + i);
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_O_FRAG_EMPTY + i + 16);
+            AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(K::CrossCoreFlags::UBUF_O_FRAG_EMPTY + i);
+            AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(K::CrossCoreFlags::UBUF_O_FRAG_EMPTY + i + 16);
         }
         for (uint32_t i = 0; i < K::NUM_OUTPUT_FRAGS; i++) {
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i);
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i + 16);
+            AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(K::CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i);
+            AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(K::CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i + 16);
         }
         for (uint32_t i = 0; i < K::NUM_UB_Q_FRAG_BUFS; i++) {
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_Q_FRAG_EMPTY + i);
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::UBUF_Q_FRAG_EMPTY + i + 16);
+            AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(K::CrossCoreFlags::UBUF_Q_FRAG_EMPTY + i);
+            AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(K::CrossCoreFlags::UBUF_Q_FRAG_EMPTY + i + 16);
         }
         for (uint32_t i = 0; i < K::NUM_L1_Q_BUFS; i++)
             wait_flag(PIPE_MTE1, PIPE_MTE2, event_t(K::CubeCoreFlags::L1_Q_EMPTY + i));
@@ -102,9 +105,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *argv) {
             wait_flag(PIPE_V, PIPE_MTE2, event_t(K::VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + i));
         for (uint32_t i = 0; i < K::NUM_UB_Q_FRAG_BUFS; i++)
             wait_flag(PIPE_MTE3, PIPE_V, event_t(K::VectorCoreFlags::Q_FRAG_BUF_EMPTY + i));
-        AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::L1_S_EMPTY);
+        AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(K::CrossCoreFlags::L1_S_EMPTY);
         for (uint32_t i = 0; i < K::NUM_L1_KV_BUFS; i++)
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(K::CrossCoreFlags::L1_KV_BUF_EMPTY + i);
+            AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(K::CrossCoreFlags::L1_KV_BUF_EMPTY + i);
     }
     pipe_barrier(PIPE_ALL);
 }
