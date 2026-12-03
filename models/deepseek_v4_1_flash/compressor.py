@@ -688,6 +688,65 @@ def _rotate_quantize(
     return (packed, factors)
 
 
+@pl.jit.inline(auto_scope=False)
+def _pool_and_publish_row(kv_proj: pl.Tensor, score_proj: pl.Tensor, state_flat: pl.Tensor,
+                          gamma: pl.Tile[[512], pl.BF16, pl.Mem.Vec], latent: pl.Tensor,
+                          cosine: pl.Tensor, sine: pl.Tensor, cache_flat: pl.Tensor,
+                          token: pl.Scalar[pl.INDEX], previous: pl.Scalar[pl.INDEX], target: pl.Scalar[pl.INT64],
+                          deepinfer_cache: pl.constexpr):
+    # 非负 previous 指向本次投影。负值以 -2-槽号编码上一轮的状态。
+    if deepinfer_cache:
+        kv_column = 512
+        gate_column = 0
+    else:
+        kv_column = 0
+        gate_column = 512
+    current_kv_row = pl.load(kv_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
+    ck = pl.reshape(current_kv_row, [512])
+    current_score_row = pl.load(score_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
+    cs = pl.reshape(current_score_row, [512])
+    pk = pl.create_tile([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    ps = pl.create_tile([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    if previous >= 0:
+        previous_kv_row = pl.load(kv_proj, [previous, 0], [1, 512], target_memory=pl.Mem.Vec)
+        pk = pl.reshape(previous_kv_row, [512])
+        previous_score_row = pl.load(
+            score_proj, [previous, 0], [1, 512],
+            target_memory=pl.Mem.Vec,
+        )
+        ps = pl.reshape(previous_score_row, [512])
+    else:
+        history = -2 - previous
+        history_kv_row = pl.load(state_flat, [history, kv_column], [1, 512], target_memory=pl.Mem.Vec)
+        pk = pl.reshape(history_kv_row, [512])
+        history_score_row = pl.load(
+            state_flat, [history, gate_column], [1, 512],
+            target_memory=pl.Mem.Vec,
+        )
+        ps = pl.reshape(history_score_row, [512])
+    pooled, rotated = _pool_normalize(ck, cs, pk, ps, gamma)
+    latent_row = pl.reshape(pooled, [1, 512])
+    pl.store(latent_row, [token, 0], latent)
+    if target >= 0:
+        cosine_row = pl.load(cosine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
+        cosv = pl.reshape(cosine_row, [32])
+        sine_row = pl.load(sine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
+        sinv = pl.reshape(sine_row, [32])
+        payload, factors = _rotate_quantize(rotated, cosv, sinv, deepinfer_cache)
+        payload_row = pl.reshape(payload, [1, 256])
+        pl.store(payload_row, [target, 0], cache_flat)
+        factor_tile = pl.reshape(factors, [1, 64])
+        factor_row = pl.tile.slice(factor_tile, [1, 32], [0, 0])
+        if deepinfer_cache:
+            sf32 = pl.cast(factor_row, pl.FP32)
+            sf8 = pl.cast(sf32, pl.FP8E4M3FN, mode="rint")
+            scale_bytes = pl.reinterpret_view(pl.reinterpret_view(sf8, pl.INT8), pl.UINT8)
+        else:
+            scale_bytes = pl.reinterpret_view(factor_row, pl.UINT8)
+        pl.store(scale_bytes, [target, 256], cache_flat)
+    return latent, cache_flat
+
+
 @pl.jit.incore
 def _c2a_compress(
     kv_proj: pl.Tensor,
@@ -760,32 +819,6 @@ def _c2a_compress(
                     valid = valid_block and req == request and (position >= 0)
                     if phase == 0:
                         if valid and position % 2 == 1:
-                            current_kv_row = pl.load(kv_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
-                            ck = pl.reshape(current_kv_row, [512])
-                            current_score_row = pl.load(score_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
-                            cs = pl.reshape(current_score_row, [512])
-                            pk = pl.create_tile([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-                            ps = pl.create_tile([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-                            if token > start:
-                                previous_kv_row = pl.load(kv_proj, [token - 1, 0], [1, 512], target_memory=pl.Mem.Vec)
-                                pk = pl.reshape(previous_kv_row, [512])
-                                previous_score_row = pl.load(
-                                    score_proj, [token - 1, 0], [1, 512],
-                                    target_memory=pl.Mem.Vec,
-                                )
-                                ps = pl.reshape(previous_score_row, [512])
-                            else:
-                                history = block * ring_size + (position - 1) % ring_size
-                                history_kv_row = pl.load(state_flat, [history, kv_column], [1, 512], target_memory=pl.Mem.Vec)
-                                pk = pl.reshape(history_kv_row, [512])
-                                history_score_row = pl.load(
-                                    state_flat, [history, gate_column], [1, 512],
-                                    target_memory=pl.Mem.Vec,
-                                )
-                                ps = pl.reshape(history_score_row, [512])
-                            pooled, rotated = _pool_normalize(ck, cs, pk, ps, gamma)
-                            latent_row = pl.reshape(pooled, [1, 512])
-                            pl.store(latent_row, [token, 0], latent)
                             target = pl.tensor.read(slots, [token])
                             for future in pl.range(token + 1, num_tokens):
                                 future_slot = pl.tensor.read(slots, [future])
@@ -809,23 +842,14 @@ def _c2a_compress(
                                             and (future < future_end)
                                         ):
                                             target = pl.cast(-1, pl.INT64)
-                            if target >= 0:
-                                cosine_row = pl.load(cosine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
-                                cosv = pl.reshape(cosine_row, [32])
-                                sine_row = pl.load(sine, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
-                                sinv = pl.reshape(sine_row, [32])
-                                payload, factors = _rotate_quantize(rotated, cosv, sinv, deepinfer_cache)
-                                payload_row = pl.reshape(payload, [1, 256])
-                                pl.store(payload_row, [target, 0], cache_flat)
-                                factor_tile = pl.reshape(factors, [1, 64])
-                                factor_row = pl.tile.slice(factor_tile, [1, 32], [0, 0])
-                                if deepinfer_cache:
-                                    sf32 = pl.cast(factor_row, pl.FP32)
-                                    sf8 = pl.cast(sf32, pl.FP8E4M3FN, mode="rint")
-                                    scale_bytes = pl.reinterpret_view(pl.reinterpret_view(sf8, pl.INT8), pl.UINT8)
-                                else:
-                                    scale_bytes = pl.reinterpret_view(factor_row, pl.UINT8)
-                                pl.store(scale_bytes, [target, 256], cache_flat)
+                            previous = token - 1
+                            if token == start:
+                                history = block * ring_size + (position - 1) % ring_size
+                                previous = -2 - history
+                            latent, cache_flat = _pool_and_publish_row(
+                                kv_proj, score_proj, state_flat, gamma, latent, cosine, sine, cache_flat,
+                                token, previous, target, deepinfer_cache,
+                            )
                         else:
                             zero = pl.tile.full([1, 512], dtype=pl.BF16, value=0.0)
                             pl.store(zero, [token, 0], latent)

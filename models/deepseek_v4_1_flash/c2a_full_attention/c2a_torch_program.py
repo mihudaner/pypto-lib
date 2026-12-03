@@ -22,7 +22,8 @@ from c2a_full_attention.hc_tail import ffn_hc, ffn_hc_banded
 from hc import PRE_NORM_STORE_T_TILE, hc_post, hc_pre_moe, hc_project, hc_sinkhorn
 from c2a_full_attention.flash_attention import fused_sparse_attention
 from c2a_full_attention.hc_front import collapsed_attention_input
-from compressor import c2a_current_hidden_project, c2a_compressor_publish_native
+from compressor import c2a_current_hidden_project
+from c2a_full_attention.compressor_rows import prepare_compressor_rows, publish_compressor_rows
 from c2a_full_attention.index_key import project_publish_key
 from decode_indexer import _select_qli_attention, prepare_score_metadata
 from lightning_indexer import idx_q_pypto
@@ -159,6 +160,10 @@ def _make_program(finish_attention, prepacked_wvo, select_indices=_select_qli_at
         attn_pre_mix = pl.create_tensor([capacity, HC_MULT], dtype=pl.FP32)
         if capacity == 96:
             metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
+            compress_plan = prepare_compressor_rows(
+                token_to_req_indices, position_ids, compressed_slots, query_start_loc,
+                state_block_table, state_cache, num_tokens,
+            )
             padded = (capacity + 95) // 96 * 96
             x_norm = pl.create_tensor([capacity, D], dtype=pl.BF16)
             payload = pl.create_tensor([padded, D], dtype=pl.FP8E4M3FN)
@@ -179,9 +184,10 @@ def _make_program(finish_attention, prepacked_wvo, select_indices=_select_qli_at
             c2a_current_hidden_project(x_norm, compressor_wkv, compressor_wgate, index_weights_proj,
                                        kv, gate, weights, num_tokens)
             latent = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
-            c2a_compressor_publish_native(kv, gate, query_start_loc, position_ids, token_to_req_indices,
-                                          state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
-                                          compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache)
+            publish_compressor_rows(
+                kv, gate, state_cache, compressor_norm_weight, latent, compressed_rope_cos,
+                compressed_rope_sin, compressed_cache, compress_plan,
+            )
             project_publish_key(
                 latent, index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
                 compressed_slots, index_cache, num_tokens,
