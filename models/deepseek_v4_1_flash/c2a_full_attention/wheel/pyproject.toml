@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsv41_c2a_full_attention"
+version = "0.1.0.dev3"
+description = "DeepSeek V4.1 Flash layer 2 C2A full attention for Ascend A5"
+requires-python = ">=3.11,<3.12"
+dependencies = ["torch==2.9.0", "torch-npu==2.9.0.post9"]
+
+[tool.setuptools]
+packages = ["c2a_full_attention"]
+
+[tool.setuptools.package-data]
+c2a_full_attention = ["a5/c2a_abi.json", "a5/c2a_callable.bin"]

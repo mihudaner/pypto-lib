@@ -19,6 +19,8 @@ The [standalone A5 PyTorch operator](../../../models/deepseek_v4_1_flash/c2a_ful
 runs layer 2 C2A full decode from the preceding MoE residual update through the
 following FFN Sinkhorn. It supports eager calls and ACLGraph capture/replay on
 caller-owned cache and metadata tensors.
+The [A5 wheel](../../../models/deepseek_v4_1_flash/c2a_full_attention/wheel/README.md)
+ships the compiled program and registers `torch.ops.pypto.dsv41_c2a_full_attention`.
 
 ## Model configuration
 

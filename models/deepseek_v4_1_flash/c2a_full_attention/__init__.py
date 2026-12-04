@@ -8,10 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """A5 第 2 层 C2A full 的 PyTorch out 算子。参数顺序遵循编译产物的设备 ABI。"""
 
+import atexit
 import itertools
 import json
+import os
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 
 import torch
 
@@ -45,30 +47,97 @@ _WRITABLE = CACHES + OUTPUTS
 _HANDLES = itertools.count(1)
 _REGISTRY = {}
 _LOCK = RLock()
+_DEFAULT_PLANS = {}
+_DEFAULT_LOCK = Lock()
 _LIB = torch.library.Library("pypto", "FRAGMENT")
 
 
 def _schema():
-    args = ["int plan"]
+    args = ["int plan=0", "*"]
     for name in ARGUMENTS:
         tag = f"({chr(97 + _WRITABLE.index(name))}!)" if name in _WRITABLE else ""
         args.append(f"Tensor{tag} {name}")
     return "dsv41_c2a_full_attention(" + ", ".join(args) + ") -> ()"
 
 
+def _open_default_plan(device):
+    from .c2a_torch_runtime import LiveGraphError
+    from pypto import _torch_npu
+    from pypto.runtime.kernel.owner import _OwnerThread
+
+    # Simpler requires init and close on the same thread, including at process exit.
+    artifact = Path(__file__).resolve().parent / "a5"
+    if not artifact.is_dir():
+        # A source checkout may precede the installed wheel on PYTHONPATH.
+        from importlib.metadata import PackageNotFoundError, distribution
+
+        try:
+            artifact = distribution("dsv41_c2a_full_attention").locate_file("c2a_full_attention/a5")
+        except PackageNotFoundError as exc:
+            raise RuntimeError("Install the C2A wheel or use C2AFullAttention(artifact_dir, device)") from exc
+    context = _torch_npu.borrow_context(device.index)
+    owner = _OwnerThread()
+
+    def initialize():
+        with torch.npu.device(device):
+            _torch_npu.bind_context(context)
+            return C2AFullAttention(artifact, device)
+
+    try:
+        plan = owner.call(initialize)
+    except BaseException:
+        owner.stop()
+        raise
+
+    def finalize():
+        with torch.npu.device(device):
+            _torch_npu.bind_context(context)
+            plan.close()
+
+    def shutdown(pid):
+        if os.getpid() != pid:
+            _torch_npu.retain_until_exit(plan)
+            return
+        try:
+            owner.call(finalize)
+        except LiveGraphError:
+            # The framework may still replay a graph owned by another exit hook.
+            _torch_npu.retain_until_exit(plan)
+        except BaseException:
+            _torch_npu.retain_until_exit(plan)
+            raise
+        finally:
+            owner.stop()
+
+    atexit.register(shutdown, os.getpid())
+    return plan
+
+
+def _launch(plan=0, **inputs):
+    tensors = tuple(inputs[name] for name in ARGUMENTS)
+    if plan:
+        with _LOCK:
+            prepared = _REGISTRY.get(plan)
+        if prepared is None:
+            raise RuntimeError("C2A 运行实例已关闭或未在本进程准备")
+        prepared._run(tensors)
+        return
+
+    device = tensors[0].device
+    with torch.npu.device(device):
+        with _DEFAULT_LOCK:
+            prepared = _DEFAULT_PLANS.get(device)
+            if prepared is None:
+                if torch.npu.is_current_stream_capturing():
+                    raise RuntimeError("Run one eager C2A call on this NPU before ACLGraph capture")
+                prepared = _open_default_plan(device)
+                _DEFAULT_PLANS[device] = prepared
+        prepared._run(tensors)
+
+
 _LIB.define(_schema())
-
-
-def _launch(plan, *tensors):
-    with _LOCK:
-        prepared = _REGISTRY.get(plan)
-    if prepared is None:
-        raise RuntimeError("C2A 运行实例已关闭或未在本进程准备")
-    prepared._run(tensors)
-
-
 _LIB.impl("dsv41_c2a_full_attention", _launch, "PrivateUse1")
-_LIB.impl("dsv41_c2a_full_attention", lambda plan, *tensors: None, "Meta")
+_LIB.impl("dsv41_c2a_full_attention", lambda plan=0, **inputs: None, "Meta")
 
 
 class C2AFullAttention:

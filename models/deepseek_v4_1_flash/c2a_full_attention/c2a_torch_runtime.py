@@ -21,6 +21,10 @@ import torch
 _GENERATIONS = count(1)
 
 
+class LiveGraphError(RuntimeError):
+    """A replayable graph still owns the worker's native resources."""
+
+
 @dataclass
 class _Use:
     keys: list
@@ -117,14 +121,18 @@ class C2ARuntime:
                 self._retire(ticket, use)
 
     def _capture_anchor(self, model, raw_stream):
+        anchor = None
         for ticket, use in self.pending.items():
             if not use.model:
-                raise RuntimeError("请在 ACLGraph 捕获前调用 prepare_capture() 完成 eager 任务退役")
-            if use.model == model and use.retained and not ticket._native_submission._model_destroyed():
+                # Poll warm-up to free its execution slot. Full retirement can synchronize
+                # streams, so leave the ticket and its tensor owners for _reap outside capture.
+                if not ticket.done:
+                    raise RuntimeError("Synchronize eager C2A work before beginning ACLGraph capture")
+            elif use.model == model and use.retained and not ticket._native_submission._model_destroyed():
                 if use.stream != raw_stream:
                     raise ValueError("同一 ACLGraph 中的 C2A 调用需要使用同一录制流")
-                return ticket._native_submission
-        return None
+                anchor = ticket._native_submission
+        return anchor
 
     def run(self, tensors):
         from simpler.buffer import Buffer
@@ -207,6 +215,6 @@ class C2ARuntime:
                 return
             self._reap(wait_eager=True)
             if self.pending:
-                raise RuntimeError("请先 reset 或销毁仍可重放的 ACLGraph")
+                raise LiveGraphError("请先 reset 或销毁仍可重放的 ACLGraph")
             self.worker.close()
             self.worker = None

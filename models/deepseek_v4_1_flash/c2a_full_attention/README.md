@@ -2,6 +2,8 @@
 
 `torch.ops.pypto.dsv41_c2a_full_attention` 运行 DeepSeek V4.1 Flash 第 2 层（从 0 编号）的单卡 decode。一次 PyTorch 调用提交一个多任务 PyPTO 程序，由 Simpler A5 HBG 执行。框架入口和模型计算分别见 [PyTorch 算子](__init__.py) 和 [PyPTO 编排](c2a_torch_program.py)。
 
+安装 `dsv41_c2a_full_attention` wheel 并导入仓里的 `c2a_full_attention` 模块后，可直接调用 `torch.ops.pypto.dsv41_c2a_full_attention(**inputs)`。包按设备管理执行实例。下文指定产物目录的 `C2AFullAttention` 示例也使用同一个 Torch 注册。参见[安装与调用说明](wheel/README.md)和[连续两步调用示例](wheel/example_wheel.py)。
+
 ## 输入、输出与持久状态
 
 入口从上一段 MoE 合并完的 BF16 `prev_sublayer[T,5120]`、原 FP32 四路 residual、post mix 和 residual mix 开始。上一段生成的 `pre_mix` 也由调用方传入。程序执行上一段的 `hc_post`、完整 `decode_c2a_full`（压缩比 2、滑窗 128、物理 Top‑512），然后执行下一段 MoE 的 `hc_pre_moe` 和 FFN 侧 Sinkhorn。专家计算、gate 与跨卡通信在调用方一侧。
